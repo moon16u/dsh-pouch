@@ -15,7 +15,7 @@
     "plugins"
   ],
   "author": "moon16u",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/moon16u/dsh-pouch.git"

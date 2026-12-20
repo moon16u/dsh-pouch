@@ -46,4 +46,4 @@ npm test
 测试入口按平台选择用例。原生测试在 Linux、Windows 和 macOS 上使用一次性的 Node/HTTP 测试宿主，不操作现网 DSH；非 Linux 平台略过仅针对 Shell 路径的测试。`Restart Native Platforms` workflow 在三个操作系统上运行不依赖外部包的原生测试；原生错误页的重试使用 Node，不再使用 Bash。
 
 ## 许可
-[MITNC-1.0](./LICENSE)（MIT + NO CLAUDE 协议）
+[MIT](../../LICENSE)

@@ -46,4 +46,4 @@ Smoke tests set `DSH_RESTART_DRY_RUN=1` and use a temporary `DSH_HOME`; scheduli
 The test runner selects platform-appropriate suites. Native tests run on Linux, Windows and macOS and use disposable Node/HTTP hosts, not a live DSH installation. Linux-only shell suites are omitted elsewhere. The `Restart Native Platforms` workflow runs the dependency-free native suites on all three operating systems; native error-page retry uses Node instead of Bash.
 
 ## License
-[MITNC-1.0](./LICENSE) (MIT + NO CLAUDE License)
+[MIT](../../LICENSE)

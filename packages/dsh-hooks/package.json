@@ -49,7 +49,7 @@
     "approval"
   ],
   "author": "moon16u",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MIT",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
