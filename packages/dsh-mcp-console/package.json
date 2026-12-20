@@ -75,7 +75,7 @@
   "scripts": {
     "test": "node test/run.mjs"
   },
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/moon16u/dsh-pouch.git",

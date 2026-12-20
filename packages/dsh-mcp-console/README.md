@@ -88,4 +88,4 @@ Project-scoped servers are routed by `?sessionId=<id>` to that session's project
 pnpm --filter @moon16u/dsh-mcp-console test
 
 ## License
-[MIT](../../LICENSE)
+[MITNC-1.0](./LICENSE) (MIT + NO CLAUDE License)

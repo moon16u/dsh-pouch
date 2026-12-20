@@ -6,7 +6,7 @@
 
 **English** | [中文](./README.zh-CN.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
 [![DeepSeek Harness](https://img.shields.io/badge/DSH-0.2.2--rc.1-purple.svg)](https://github.com/deepseek-ai/deepseek-harness)
 [![pnpm workspace](https://img.shields.io/badge/pnpm-workspace-orange.svg)](https://pnpm.io/workspaces)
 
@@ -84,5 +84,5 @@ pnpm test
 
 ## 📄 License & Credits
 
-* [MIT License](./LICENSE) © 2026 moon16u
+* [MITNC-1.0 (MIT + NO CLAUDE License)](./LICENSE) © 2026 moon16u
 * Logo icon: [Toolbox icon](https://icons8.com/icon/41P574Kp7REI/toolbox) by [Icons8](https://icons8.com).
