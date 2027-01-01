@@ -441,6 +441,32 @@ test("DSH bridge internal URL uses authenticated Host for origin checking", asyn
   });
   assert.equal((await route.fetch(request)).status, 200);
 });
+
+test("Desktop forwarded approval requests accept the dsh-app proxy shape", async (t) => {
+  const f = fixture(t);
+  const routes = new Map();
+  registerRoutes({ connection: { fetch: { register: (route) => { routes.set(route.path, route); return () => {}; } } },
+    effect: (setup) => setup() }, f.engine);
+  const entry = f.engine.inspect(f.cwd).entries[0];
+  const route = routes.get(API + "/review");
+  const payload = JSON.stringify({ cwd: f.cwd, key: entry.key, hash: entry.hash });
+  const send = (headers) => route.fetch(new Request("http://dsh.internal" + API + "/review", {
+    method: "POST", headers: { "content-type": "application/json", "x-dsh-hook-ui": "1", ...headers }, body: payload,
+  }));
+  // The Desktop shell forwards /api requests after stripping Origin and Sec-Fetch-Site.
+  assert.equal((await send({ host: "127.0.0.1:44891" })).status, 200);
+  // A retained Desktop document origin is accepted for a loopback Host as well.
+  assert.equal((await send({ host: "127.0.0.1:44891", origin: "dsh-app://app" })).status, 200);
+  // A browser-shaped request without Origin is not the Desktop proxy.
+  assert.equal((await send({ host: "127.0.0.1:44891", "sec-fetch-site": "same-origin" })).status, 400);
+  // The Desktop shape on a non-loopback Host is refused.
+  assert.equal((await send({ host: "example.test" })).status, 400);
+  assert.equal((await send({ host: "example.test", origin: "dsh-app://app" })).status, 400);
+  // Other custom origins and cross-site requests remain refused.
+  assert.equal((await send({ host: "127.0.0.1:44891", origin: "dsh-app://evil" })).status, 400);
+  assert.equal((await send({ host: "127.0.0.1:44891", origin: "http://127.0.0.1:44891",
+    "sec-fetch-site": "cross-site" })).status, 400);
+});
 test("per-event combined context is bounded even when many handlers return large context", async (t) => {
   const f = fixture(t, document(Array.from({ length: 4 }, (_, i) => ({
     id: `large-${i}`, type: "command", command: ":", contextBytes: 262144,
