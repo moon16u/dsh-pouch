@@ -55,7 +55,7 @@ git push origin vdsh-hooks@2.0.1
 
 The workflow reads the package directory and version out of the tag, checks that `packages/<name>/package.json` agrees, runs that package's tests, refuses a version npm already has, publishes with provenance, then polls until the version resolves. A tag that does not match the manifest fails before npm is touched.
 
-`NPM_TOKEN` must be a repository secret with publish rights on the `@moon16u` scope. `--provenance` needs the workflow's `id-token: write` permission, which is already set.
+Publishing authenticates via **npm Trusted Publishing (OIDC)** — no `NPM_TOKEN` repository secret is needed. Each published package on npmjs.com must list `moon16u/dsh-pouch` with workflow filename `publish.yml` under **Settings → Trusted Publisher**; the workflow already grants `id-token: write` and verifies `npm >= 11.5.1`.
 
 ### Tag history
 
