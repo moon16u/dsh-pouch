@@ -1,9 +1,8 @@
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { webLaunchPlan } from "./launch-plan.js";
 import { accessSync, closeSync, constants, mkdirSync, openSync } from "node:fs";
-import { isAbsolute, join, win32 } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isSea } from "node:sea";
 
 export const NATIVE_WORKER = fileURLToPath(new URL("../scripts/dsh-restart-worker.mjs", import.meta.url));
 
@@ -27,36 +26,7 @@ export function nativeLaunchPlan(ctx, home, sessionId, runtime = process) {
   if (!profile || profile.name === "desktop" || runtime.connected || runtime.versions?.electron) {
     throw new Error("Native restart supports CLI/Web hosts, not Electron/IPC-managed hosts. Restart those through their owner.");
   }
-  if (runtime.versions?.bun || runtime.pkg || (runtime === process && isSea())) {
-    throw new Error("Native restart requires a Node.js CLI host, not an embedded executable runtime.");
-  }
-  const server = ctx.get?.("webServer");
-  if (!server || typeof server.getOrigin !== "function") throw new Error("Native restart requires a running Web server.");
-  const origin = new URL(server.getOrigin());
-  if (!["http:", "https:"].includes(origin.protocol) || origin.username || origin.password) {
-    throw new Error("Invalid Web server origin for native restart.");
-  }
-  const path = runtime.platform === "win32" ? win32 : { isAbsolute };
-  const entry = runtime.argv[1];
-  if (!entry || !path.isAbsolute(entry) || !path.isAbsolute(runtime.execPath)) {
-    throw new Error("Native restart requires absolute Node and CLI entry paths.");
-  }
-  const args = [...runtime.execArgv, ...runtime.argv.slice(1)];
-  if (!args.includes("--no-open")) args.push("--no-open");
-  return {
-    plan: {
-      id: randomUUID(),
-      sessionId,
-      ownerPid: runtime.pid,
-      executable: runtime.execPath,
-      args,
-      cwd: profile.cwd || runtime.cwd(),
-      home: profile.home || home,
-      origin: origin.origin,
-      platform: runtime.platform,
-    },
-    exit,
-  };
+  return { plan: webLaunchPlan(ctx, home, sessionId, runtime), exit };
 }
 
 export async function scheduleNativeRestart(ctx, home, sessionId, delayMs, track, publish, internals = {}) {

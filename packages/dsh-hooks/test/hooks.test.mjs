@@ -9,7 +9,9 @@ import { HookEngine } from "../lib/hooks/engine.js";
 import { parseOutput, runCommand, bounded } from "../lib/hooks/runner.js";
 import { registerAdapters } from "../lib/hooks/adapters.js";
 import { registerRoutes, API } from "../lib/hooks/routes.js";
-import { Config } from "../lib/index.js";
+import { Context } from "@deepseek-ai/cordis";
+import { Config, apply } from "../lib/index.js";
+import { resolveHooksHome } from "../lib/hooks/index.js";
 
 const document = (hooks = [{ id: "test", type: "command", command: "printf hello" }], event = "SessionStart", matcher = "*") =>
   JSON.stringify({ version: 1, hooks: { [event]: [{ matcher, hooks }] } });
@@ -24,7 +26,7 @@ function cleanup(root) {
   }
   fs.rmdirSync(root);
 }
-function fixture(t, config = document(), execute) {
+function fixture(t, config = document(), execute, workingDirectory) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "_tmp_dsh-hooks-test-")));
   const cwd = path.join(root, "workspace");
   const home = path.join(root, "home");
@@ -32,7 +34,7 @@ function fixture(t, config = document(), execute) {
   const settings = { commandHooksEnabled: true, commandHooks: config };
   const store = new HookStore(path.join(home, "state.json"));
   const calls = [];
-  const engine = new HookEngine({ store, cwd, home, profile: "test", subprocess: {},
+  const engine = new HookEngine({ store, cwd, home, workingDirectory, profile: "test", subprocess: {},
     getConfig: () => settings, logger: { warn() {} },
     execute: execute ?? (async (subprocess, entry, input) => {
       calls.push({ entry, input }); return { status: "completed", stdout: "context", exitCode: 0 };
@@ -376,7 +378,7 @@ test("PostCompact work is awaited at the immediate request retry; failed compact
   await h["agent/request"]({ agent }, async () => config);
   assert.equal(appended.length, 1);
 });
-test("Stop continuation is capped to three and never wakes on observation-only context", async () => {
+test("Stop steering is capped to three checks per turn", async () => {
   const h = adapters(async () => ({ block: true, reason: "continue", contexts: [] }));
   let steered = 0;
   const agent = { steer: () => steered++ };
@@ -485,4 +487,329 @@ test("status masks explicit environment values and rejects arbitrary filesystem 
   assert.deepEqual(response.data.entries[0].env, ["SECRET"]);
   assert.ok(!JSON.stringify(response.data).includes("hidden"));
   assert.equal((await api("/status?cwd=/")).status, 400);
+});
+
+test("home expansion follows dsh-home-paths including blank and space-bearing overrides", () => {
+  for (const blank of ["", "  "]) assert.equal(resolveHooksHome(blank), path.join(os.homedir(), ".dsh"));
+  assert.equal(resolveHooksHome("~"), os.homedir());
+  for (const prefix of ["~/", "~\\"]) assert.equal(resolveHooksHome(prefix + "月 见"), path.join(os.homedir(), "月 见"));
+  for (const literal of ["~other", "  spaced path  "]) assert.equal(resolveHooksHome(literal), path.resolve(literal));
+});
+
+test("worktree changes refresh project discovery and require fresh cwd-bound approvals", async (t) => {
+  let current;
+  const f = fixture(t, document(), undefined, {
+    get(session) { assert.equal(session, f.agent.session); return current; },
+  });
+  const h = {};
+  registerAdapters({ on(name, handler) { h[name] = handler; } }, f.engine);
+  const makeWorktree = (name) => {
+    const tree = path.join(f.root, name);
+    fs.mkdirSync(tree);
+    fs.writeFileSync(path.join(tree, ".git"), "gitdir: elsewhere");
+    fs.mkdirSync(path.join(tree, ".dsh"));
+    fs.writeFileSync(path.join(tree, ".dsh", "hooks.json"), document());
+    const dir = path.join(tree, "src");
+    fs.mkdirSync(dir);
+    return dir;
+  };
+  const first = makeWorktree("first");
+  const second = makeWorktree("second");
+  current = first;
+  delete f.agent.session.header.cwd;
+  await h["agent/created"]({ agent: f.agent, source: "startup" });
+  const entries = f.engine.inspect(first).entries;
+  assert.deepEqual(entries.map((entry) => entry.sourceLabel), ["profile", "project"]);
+  for (const entry of entries) f.engine.change("trust", first, entry.key, entry.hash);
+  await f.engine.dispatch("SessionStart", f.agent, {}, "before");
+  assert.deepEqual(f.calls.map(({ input }) => input.cwd), [first, first]);
+  const alias = path.join(f.root, "alias");
+  fs.symlinkSync(second, alias, process.platform === "win32" ? "junction" : "dir");
+  current = alias;
+  f.agent.session.header.cwd = first;
+  h["session/event"](f.agent.session, { type: "workspace-root/change" });
+  assert.throws(() => f.engine.inspect(first), /not attached/);
+  const view = f.engine.inspect(alias);
+  assert.equal(view.cwd, second);
+  assert.ok(view.entries.every((entry) => !entry.trusted));
+  assert.equal(view.entries[1].source, path.join(path.dirname(second), ".dsh", "hooks.json"));
+  assert.throws(() => f.engine.change("trust", second, entries[0].key, entries[0].hash), /changed/);
+  await f.engine.dispatch("SessionStart", f.agent, {}, "after");
+  assert.equal(f.calls.length, 2);
+  const project = view.entries[1];
+  f.engine.change("trust", second, project.key, project.hash);
+  await f.engine.dispatch("SessionStart", f.agent, {}, "approved");
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.calls.at(-1).entry.cwd, second);
+  assert.equal(f.calls.at(-1).input.cwd, second);
+});
+
+test("remote session selection skips cwd lookup, discovery and local commands, including queued work", async (t) => {
+  let host;
+  let reads = 0;
+  const f = fixture(t, document(), undefined, {
+    host: () => host,
+    get(session) { reads++; return session.header.cwd; },
+  });
+  trustAll(f);
+  const pending = f.engine.dispatch("SessionStart", f.agent, {}, "local");
+  host = { id: "local", cwd: f.cwd };
+  await pending;
+  assert.equal(f.store.history(f.cwd)[0].status, "skipped");
+  const before = reads;
+  f.settings.commandHooks = "invalid";
+  const result = await f.engine.dispatch("PreToolUse", f.agent, {}, "remote");
+  assert.equal(result.block, false);
+  assert.equal(reads, before);
+  assert.equal(f.calls.length, 0);
+  host = undefined;
+  f.settings.commandHooks = document();
+  await f.engine.dispatch("SessionStart", f.agent, {}, "back");
+  assert.equal(f.calls.length, 1);
+});
+
+test("remote tool calls delegate pre, approval and post without suppressing other agents' hooks", async () => {
+  const seen = [];
+  const h = adapters(async (event) => { seen.push(event); return { block: true, contexts: [] }; });
+  const exec = { agent: {}, host: { id: "ssh", cwd: "/remote" }, callId: "call", name: "Bash" };
+  const request = { agent: exec.agent, callId: exec.callId, toolName: exec.name };
+  const ask = { kind: "ask" };
+  assert.equal(await h["tools/pre-execute"](exec, () => ask), ask);
+  assert.equal(await h["approval/request"](request, () => "allowed-once"), "allowed-once");
+  const post = { kind: "accept" };
+  assert.equal(await h["tools/post-execute"](exec, {}, () => post), post);
+  assert.deepEqual(seen, []);
+  assert.equal(await h["approval/request"]({ ...request, agent: {} }, () => assert.fail()), "rejected");
+  h["tools/result"](exec);
+  assert.equal(await h["approval/request"](request, () => assert.fail()), "rejected");
+  assert.deepEqual(seen, ["PermissionRequest", "PermissionRequest"]);
+});
+
+test("origin distinguishes side and rewind sessions from subagents and handles legacy headers", async (t) => {
+  const f = fixture(t);
+  trustAll(f);
+  const header = f.agent.session.header;
+  header.parentSession = "parent";
+  for (const origin of ["side", "rewind", "subagent", undefined]) {
+    header.origin = origin;
+    await f.engine.dispatch("SessionStart", f.agent, { source: origin }, origin ?? "legacy");
+  }
+  header.version = 4;
+  await f.engine.dispatch("SessionStart", f.agent, { source: "ordinary" }, "v4");
+  delete header.parentSession;
+  header.origin = "subagent";
+  await f.engine.dispatch("SessionStart", f.agent, {}, "subagent");
+  assert.deepEqual(f.calls.map(({ input }) => input.source), ["side", "rewind", "ordinary"]);
+});
+
+test("Cordis waterfall runs PermissionRequest before ordinary native forwarders in either order", async (t) => {
+  for (const before of [true, false]) {
+    const ctx = new Context();
+    t.after(() => ctx.fiber.dispose());
+    const seen = [];
+    const forward = () => ctx.on("approval/request", () => { seen.push("native"); return "allowed-once"; });
+    if (before) forward();
+    let block = true;
+    registerAdapters(ctx, { async dispatch(event) { seen.push(event); return { block }; } });
+    if (!before) forward();
+    const ask = (signal) => ctx.waterfall("approval/request", { agent: {}, signal }, () => assert.fail());
+    assert.equal(await ask(), "rejected");
+    assert.equal(await ask(AbortSignal.abort()), "cancelled");
+    block = false;
+    assert.equal(await ask(), "allowed-once");
+    assert.deepEqual(seen, ["PermissionRequest", "PermissionRequest", "native"]);
+  }
+});
+
+for (const event of ["PreToolUse", "PostToolUse"]) {
+  test(`${event} serializes large inputs only for approved, enabled, matching hooks`, async (t) => {
+    const f = fixture(t, document(undefined, event, "Bash"));
+    const extra = { tool_name: "Bash", [event === "PreToolUse" ? "tool_input" : "tool_response"]: "月".repeat(350000) };
+    f.agent.model = { current() { assert.fail("must not read a model without selected hooks"); } };
+    const run = async (id, data = extra) => {
+      const result = await f.engine.dispatch(event, f.agent, data, id);
+      assert.equal(result.block, false, result.reason);
+    };
+    await run("untrusted");
+    assert.equal(f.store.history(f.cwd)[0].status, "untrusted");
+    trustAll(f);
+    await run("matcher", { ...extra, tool_name: "Read" });
+    const [entry] = f.engine.inspect(f.cwd).entries;
+    f.engine.change("disable", f.cwd, entry.key, entry.hash);
+    await run("disabled");
+    f.engine.change("enable", f.cwd, entry.key, entry.hash);
+    delete f.agent.model;
+    const result = await f.engine.dispatch(event, f.agent, extra, "matched");
+    assert.equal(result.block, true);
+    assert.match(result.reason, /1 MiB/);
+    assert.equal(f.calls.length, 0);
+    f.settings.commandHooks = '{"hooks":{}}';
+    await run("empty");
+  });
+}
+
+function eventsDocument(events, options = {}) {
+  return JSON.stringify({ hooks: Object.fromEntries(events.map((name) =>
+    [name, [{ hooks: [{ id: name, type: "command", command: ":", ...options }] }]])) });
+}
+
+test("hot loading observes live agents and attributes tree events to the direct parent", async (t) => {
+  const f = fixture(t, eventsDocument(["SessionStart", "SubagentStart", "SubagentStop", "PostCompact"], { subagents: true }));
+  const handlers = {};
+  const scoped = new Map();
+  const root = f.agent;
+  root.ctx = { on(name, listener) {
+    assert.ok(!scoped.has(name));
+    scoped.set(name, listener);
+    return () => scoped.delete(name);
+  } };
+  const parentCwd = path.join(f.root, "parent");
+  fs.mkdirSync(parentCwd);
+  const parent = { session: { header: { id: "parent", origin: "subagent", cwd: parentCwd } } };
+  trustAll(f);
+  registerAdapters({
+    agents: { list: () => [root, parent] },
+    on(name, listener) { handlers[name] = listener; },
+  }, f.engine);
+  assert.equal(f.calls.length, 0, "never replay SessionStart on hot load");
+  assert.equal(f.store.history(parentCwd).length, 0);
+  for (const entry of f.engine.inspect(parentCwd).entries) f.engine.change("trust", parentCwd, entry.key, entry.hash);
+  const info = { id: "child", parentSessionId: "parent", provider: "local", runId: "nested" };
+  scoped.get("subagent/start")(info);
+  scoped.get("subagent/end")({ ...info, stopReason: "completed" });
+  scoped.get("subagent/start")({ ...info, runId: "orphan", parentSessionId: "missing" });
+  scoped.get("subagent/start")({ id: "direct-child", provider: "legacy", runId: "direct" });
+  await Promise.all(f.engine.pending);
+  assert.deepEqual(f.calls.map(({ input }) => [input.hook_event_name, input.session_id, input.parent_session_id,
+    input.agent_id, input.cwd, input.run_id, input.stop_reason]), [
+    ["SubagentStart", "parent", "parent", "child", parentCwd, "nested", undefined],
+    ["SubagentStop", "parent", "parent", "child", parentCwd, "nested", "completed"],
+    ["SubagentStart", "session-1", "session-1", "direct-child", f.cwd, "direct", undefined],
+  ]);
+  const [run] = f.store.history(parentCwd);
+  assert.equal(run.parentSessionId, "parent");
+  assert.equal(run.childSessionId, "child");
+
+  handlers["session/event"](parent.session, { type: "compaction/end", data: { compactionId: "after-load" } });
+  const messages = [{ source: { kind: "tool" } }];
+  const decision = await handlers["agent/pre-step"]({ agent: parent, messages }, () => ({ kind: "enter", messages }));
+  assert.equal(decision.messages[1].content[0].text, "context");
+  handlers["agent/disposed"]({ agent: root });
+  assert.equal(scoped.size, 0);
+  handlers["agent/disposed"]({ agent: parent });
+  assert.throws(() => f.engine.inspect(parentCwd), /not attached/);
+});
+
+test("pre-step uses its captured model for prompts and compactions, other events use the live selection", async (t) => {
+  const f = fixture(t, eventsDocument(["UserPromptSubmit", "SessionStart", "PostCompact"]));
+  trustAll(f);
+  const h = {};
+  registerAdapters({ on(name, handler) { h[name] = handler; } }, f.engine);
+  const agent = f.agent;
+  agent.model = { current: () => ({ provider: "host", model: "switched" }) };
+  await h["agent/created"]({ agent, source: "resume" });
+  h["session/event"](agent.session, { type: "compaction/end", data: { compactionId: "model" } });
+  const messages = [{ id: "1", source: { kind: "user" }, content: [] }];
+  await h["agent/pre-step"]({ agent, messages, turn: 1, modelSelection: { provider: "host", model: "captured" } },
+    () => ({ kind: "enter", messages }));
+  agent.model.current = () => undefined;
+  await f.engine.dispatch("SessionStart", agent, {}, "fallback");
+  delete agent.options;
+  await f.engine.dispatch("SessionStart", agent, {}, "none");
+  assert.deepEqual(f.calls.map(({ input }) => input.model), ["switched", "captured", "captured", "offline", null]);
+});
+
+test("non-blocking Stop context queues next-step messages and shares the three-check cap", async () => {
+  const queued = [];
+  const h = adapters(async () => ({ block: false, contexts: ["next step"] }));
+  const agent = { inject: (message) => queued.push(message.content[0].text), steer: () => assert.fail() };
+  for (let i = 0; i < 4; i++) await h["agent/turn-stopping"]({ agent, turn: 1 });
+  assert.deepEqual(queued, ["next step", "next step", "next step"]);
+  await h["agent/turn-stopping"]({ agent, turn: 2 });
+  assert.equal(queued.length, 4);
+});
+
+test("Origin uses HTTP(S) default ports and normalized Host while rejecting other authorities", async (t) => {
+  const f = fixture(t);
+  const api = apiFixture(f);
+  const { key, hash } = f.engine.inspect(f.cwd).entries[0];
+  for (const [origin, host, status] of [
+    ["https://EXAMPLE.test", "Example.TEST:443", 200],
+    ["http://example.test:80", "EXAMPLE.test", 200],
+    ["https://[::1]", "[::1]:443", 200],
+    ["http://example.test", "example.test:443", 400],
+    ["https://example.test", "example.test:8443", 400],
+    ["https://example.test", "other@example.test", 400],
+    ["https://example.test", "example.test/path", 400],
+    ["https://user@example.test", "example.test", 400],
+    ["null", "example.test", 400],
+  ]) {
+    const result = await api("/review", { cwd: f.cwd, key, hash }, { origin, host });
+    assert.equal(result.status, status, origin + " vs " + host);
+  }
+});
+
+test("a remote host selected during shell resolution cancels the pending local spawn", async (t) => {
+  let host;
+  let spawns = 0;
+  const f = fixture(t, document(), runCommand, {
+    host: () => host,
+    get: (session) => session.header.cwd,
+  });
+  f.engine.subprocess = {
+    terminalEnvironment: async () => ({ platform: "posix" }),
+    resolveExecutable: async () => { host = { id: "ssh", cwd: "/remote" }; return "/bin/bash"; },
+    spawn() { spawns++; },
+  };
+  trustAll(f);
+  const result = await f.engine.dispatch("SessionStart", f.agent, {}, "late-host");
+  assert.equal(spawns, 0);
+  assert.equal(result.block, false);
+  assert.equal(f.store.history(f.cwd)[0].status, "cancelled");
+});
+
+test("plugin unload detaches hot-loaded child observers without waiting for agent disposal", async (t) => {
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  const agent = { session: { header: { id: "hot" } }, ctx: new Context() };
+  t.after(() => agent.ctx.fiber.dispose());
+  ctx.provide("agents", { list: () => [agent], get: () => agent });
+  const seen = [];
+  const fiber = ctx.plugin((scope) => registerAdapters(scope, {
+    register() {},
+    dispatch(event) { seen.push(event); },
+  }));
+  await fiber.await();
+  agent.ctx.emit("subagent/start", { id: "child", runId: "run", parentSessionId: "hot" });
+  await fiber.dispose();
+  agent.ctx.emit("subagent/end", { id: "child", runId: "run", parentSessionId: "hot" });
+  assert.deepEqual(seen, ["SubagentStart"]);
+});
+
+test("Cordis mount uses the profile home and live workingDirectory for an already attached session", async (t) => {
+  const f = fixture(t);
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  const routes = new Map();
+  const agent = { session: { header: { id: "attached", cwd: path.join(f.root, "gone") } } };
+  ctx.provide("agents", { list: () => [agent] });
+  ctx.provide("subprocess", {});
+  ctx.provide("profileContext", { name: "isolated", home: f.home });
+  ctx.provide("workingDirectory", { host: () => undefined, get: () => f.cwd });
+  ctx.provide("connection", { fetch: { register(route) {
+    routes.set(route.path, route);
+    return () => routes.delete(route.path);
+  } } });
+  const fiber = ctx.plugin(apply, { commandHooks: document() });
+  await fiber.await();
+  const status = routes.get(API + "/status");
+  const response = await status.fetch(new Request("http://dsh.internal" + API + "/status?cwd=" + encodeURIComponent(f.cwd)));
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(data.cwd, f.cwd);
+  assert.equal(data.sources.find((source) => source.label === "user").path, path.join(f.home, "hooks.json"));
+  assert.equal(data.sources.find((source) => source.label === "profile").id, "profile:isolated");
+  assert.deepEqual(data.history, []);
+  await fiber.dispose();
+  assert.equal(routes.size, 0);
 });

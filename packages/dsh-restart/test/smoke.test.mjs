@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 // MUST be set before any handler runs. Scheduling is otherwise a real,
@@ -18,7 +18,12 @@ process.env.DSH_RESTART_DRY_RUN = "1";
 // `npm test` does not isolate the environment on its own.
 const sandboxHome = mkdtempSync(join(tmpdir(), "dsh-restart-test-"));
 process.env.DSH_HOME = sandboxHome;
-process.on("exit", () => rmSync(sandboxHome, { recursive: true, force: true }));
+process.on("exit", () => renameSync(sandboxHome, `${sandboxHome}.recovered`));
+
+function webService(name) {
+  if (name === "webServer") return { getOrigin: () => "http://127.0.0.1:3080" };
+  if (name === "profileContext") return { name: "web", home: sandboxHome, cwd: process.cwd() };
+}
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
@@ -34,6 +39,7 @@ test("plugin registers /dsh-restart command that returns immediately", async () 
   const mod = await import("../lib/index.js");
   let registered;
   const fakeCtx = {
+    get: webService,
     commands: {
       register(def) { registered = def; },
     },
@@ -50,6 +56,7 @@ test("plugin registers both /restart and /dsh-restart commands with localized de
   const mod = await import("../lib/index.js");
   const commands = [];
   const fakeCtx = {
+    get: webService,
     commands: {
       register(def) { commands.push(def); },
     },
@@ -73,6 +80,7 @@ test("plugin registers dsh_restart agent tool", async () => {
   const mod = await import("../lib/index.js");
   const tools = [];
   const fakeCtx = {
+    get: webService,
     commands: { register() {} },
     tools: { register(t) { tools.push(t); } },
   };
@@ -80,6 +88,8 @@ test("plugin registers dsh_restart agent tool", async () => {
   const tool = tools.find((t) => t.name === "dsh_restart");
   assert.ok(tool, "dsh_restart tool registered");
   assert.match(tool.description, /restart DSH/i);
+  assert.match(tool.description, /depends on host policy/);
+  assert.doesNotMatch(tool.description, /will resume/);
   const result = await tool.execute({}, {});
   assert.equal(result.ok, true);
   assert.match(result.text, /scheduled/);
@@ -89,6 +99,7 @@ test("dsh_restart ignores delay_ms and always schedules 3s", async () => {
   const mod = await import("../lib/index.js");
   const tools = [];
   const fakeCtx = {
+    get: webService,
     commands: { register() {} },
     tools: { register(t) { tools.push(t); } },
   };
@@ -104,6 +115,7 @@ test("dsh_restart without args schedules 3s", async () => {
   const mod = await import("../lib/index.js");
   const tools = [];
   const fakeCtx = {
+    get: webService,
     commands: { register() {} },
     tools: { register(t) { tools.push(t); } },
   };

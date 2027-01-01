@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
       matcher: "Matcher", timeout: "Timeout", seconds: " seconds", mode: "Execution",
       synchronous: "Synchronous", asynchronous: "Background (observation only)", observe: "Observation only",
       maxOutputBytes: "Output limit", contextBytes: "Context limit", bytes: " bytes",
-      onError: "On error", continue: "Continue", block: "Block", subagents: "Child sessions",
+      onError: "On error", continue: "Continue", block: "Block", subagents: "Subagent sessions",
       yes: "Included", no: "Excluded", watchFiles: "Pinned files", env: "Environment variables",
       none: "None", hash: "Definition fingerprint", detail: "Expand configuration", collapse: "Collapse configuration", more: "Additional configuration",
       openSource: "Open configuration file", openUnavailable: "Opening configuration files is unavailable on this host.",
@@ -42,7 +42,7 @@ window.__ModuleLoader__.load({
       matcher: "匹配器", timeout: "超时", seconds: " 秒", mode: "执行方式",
       synchronous: "同步", asynchronous: "后台（仅观察）", observe: "仅观察",
       maxOutputBytes: "输出上限", contextBytes: "上下文上限", bytes: " 字节",
-      onError: "失败时", continue: "继续", block: "阻断", subagents: "子会话",
+      onError: "失败时", continue: "继续", block: "阻断", subagents: "子智能体会话",
       yes: "包含", no: "不包含", watchFiles: "固定内容文件", env: "环境变量",
       none: "无", hash: "定义指纹", detail: "展开配置", collapse: "收起配置", more: "更多配置",
       openSource: "打开配置文件", openUnavailable: "当前宿主不支持打开配置文件。",
@@ -64,15 +64,6 @@ window.__ModuleLoader__.load({
       .wh-refresh{display:inline-flex;align-items:center;justify-content:center;flex:none;width:28px;height:28px;padding:5px;border:0;border-radius:6px;background:transparent;color:#8a8a8a;cursor:pointer}
       .wh-refresh:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,#f0f0f0);color:var(--dsw-alias-label-primary,#222)}
       .wh-refresh:disabled{opacity:.45;cursor:default}.wh-refresh:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#1677ff);outline-offset:2px}
-      /* Keep the native action slot, aligned with this page's title instead of its artwork. */
-      [data-plugin-item-detail="dsh-hooks"]{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:16px;padding-top:28px}
-      [data-plugin-item-detail="dsh-hooks"]>:first-child,[data-plugin-item-detail="dsh-hooks"]>:first-child>:last-child{display:contents}
-      [data-plugin-item-detail="dsh-hooks"]>:first-child>:first-child{grid-area:1/1/2/3;justify-self:start}
-      [data-plugin-item-detail="dsh-hooks"]>:first-child>:last-child>:first-child{grid-area:2/1/3/3;margin-top:32px}
-      [data-plugin-item-detail="dsh-hooks"]>:first-child>:last-child>:last-child{grid-area:3/2/4/3;align-self:center;margin-top:20px}
-      [data-plugin-item-detail="dsh-hooks"]>:nth-child(2){grid-area:3/1/4/2}
-      [data-plugin-item-detail="dsh-hooks"]>:last-child{grid-area:4/1/5/3;min-width:0}
-      [data-platform=darwin] [data-plugin-item-detail="dsh-hooks"]{padding-top:calc(28px + var(--dsh-frame-top-clearance,0px))}
       .wh-card{box-sizing:border-box;display:flex;align-items:center;gap:14px;width:100%;padding:18px 20px;margin:8px 0;text-align:left;border:1px solid var(--dsw-alias-border-l3,#ddd);border-radius:14px;background:transparent;color:inherit;cursor:pointer;font:inherit}
       .wh-card:hover{background:var(--dsw-alias-bg-module-platform,#f6f6f6)}
       .wh-card:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#1677ff);outline-offset:3px}
@@ -109,14 +100,16 @@ window.__ModuleLoader__.load({
       .wh-details{margin-top:8px}.wh-details summary{cursor:pointer;font-size:12px;color:var(--dsw-alias-label-secondary,#777);padding:6px 0}
       .wh-fields{display:grid;grid-template-columns:80px minmax(0,1fr);gap:10px 16px;padding:16px;border:1px solid var(--dsw-alias-border-l3,#ddd);border-radius:10px;margin:0;font-size:13px;line-height:1.5}
       .wh-fields dt{color:var(--dsw-alias-label-secondary,#777)}.wh-fields dd{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}
-      .wh-fields code{font-family:var(--dsw-font-mono,monospace);font-size:12px}
+      .wh-fields code{font-family:var(--ds-font-family-code, monospace);font-size:12px}
       .wh-details .wh-fields{margin-top:4px}
       .wh-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}.wh-error{color:var(--dsw-alias-state-error-primary,#bf3333);font-size:12px;overflow-wrap:anywhere}
       .wh-actions .wh-state{margin-left:auto}
       @media(max-width:560px){.wh-card{padding:16px}.wh-modal-content{padding:18px 14px}.wh-modal-content h2{font-size:20px}.wh-modal-content>p{font-size:13px;margin-bottom:14px}.wh-event-head{padding:14px;gap:10px}.wh-row{padding:8px 10px 8px 14px;gap:6px}.wh-row-label{font-size:13px}.wh-row-controls{gap:2px}.wh-state{font-size:10px}.wh-switch{margin-left:4px}.wh-hook-body{padding:10px}.wh-hook-notice{margin:8px 10px}.wh-fields{grid-template-columns:64px minmax(0,1fr);gap:10px;padding:12px;font-size:12px}.wh-fields code{font-size:11px}.wh-modal{width:calc(100vw - 24px);max-width:calc(100vw - 24px)}}
     `;
     async function request(path, data, signal) {
-      const response = await fetch(API + path, data === undefined ? { credentials: "same-origin", signal } : {
+      const base = globalThis.document?.baseURI;
+      const url = base ? new URL(API.slice(1) + path, base).href : API + path;
+      const response = await fetch(url, data === undefined ? { credentials: "same-origin", signal } : {
         method: "POST", credentials: "same-origin", signal,
         headers: { "content-type": "application/json", "x-dsh-hook-ui": "1" }, body: JSON.stringify(data),
       });
@@ -347,14 +340,19 @@ window.__ModuleLoader__.load({
       ctx.slots.inject("plugins.item", () => ctx.slots.register({
         name: "plugins.item", id: "dsh-hooks", order: 45, locale: NS,
         label: () => t("title"), inject: () => {
-          const session = ctx.remote.session;
-          return { t, refreshControl, openSource: typeof session?.openWorkspacePath === "function" ? async (path) => {
-            const result = await session.openWorkspacePath({ path });
-            if (!result.ok) throw new Error(result.error?.message || t("openUnavailable"));
+          // Cordis get() reads an optional namespace without parking the entire page.
+          const desktopFiles = ctx.get?.("remote:desktopFiles");
+          return { t, refreshControl, openSource: typeof desktopFiles?.open === "function" ? async (path) => {
+            if (typeof desktopFiles.canOpen === "function") {
+              const capability = await desktopFiles.canOpen();
+              if (!capability?.ok || !capability.value) throw new Error(t("openUnavailable"));
+            }
+            const result = await desktopFiles.open({ path });
+            if (!result?.ok) throw new Error(result?.error?.message || t("openUnavailable"));
           } : undefined };
         },
       }, HooksPage));
     }
-    return { apply, inject: ["slots", "locale", "remote", "remote.session"], HooksPage, ApprovalPage, HookRow, FieldList, fields, sourceCards, RefreshAction, RefreshButton, createRefreshControl, approveHook };
+    return { apply, inject: ["slots", "locale"], HooksPage, ApprovalPage, HookRow, FieldList, fields, sourceCards, RefreshAction, RefreshButton, createRefreshControl, approveHook };
   },
 });

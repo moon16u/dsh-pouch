@@ -114,3 +114,18 @@ test("a late helper readiness message cannot restart a cancelled host", async (t
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(exited, false);
 });
+
+test("native plans reject profile recreation, dump invocations and dynamic ports before appExit", () => {
+  const home = mkdtempSync(join(tmpdir(), "_tmp_native-options-"));
+  for (const flags of [
+    ["--from-default-profile", "web"], ["--from-default-profile=web"],
+    ["--dump-config"], ["--dump-config-schema"], ["--dump-default-config"],
+    ["--port", "0"], ["--port=0"], ["--port=000"],
+  ]) {
+    const runtime = {
+      platform: process.platform, execPath: process.execPath, execArgv: [], pid: process.pid,
+      argv: [process.execPath, process.execPath, "custom", ...flags],
+    };
+    assert.throws(() => nativeLaunchPlan(context(home, assert.fail, "custom"), home, null, runtime), /one-shot|fixed Web port/);
+  }
+});

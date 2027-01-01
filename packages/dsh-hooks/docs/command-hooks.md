@@ -1,14 +1,15 @@
 # Native command hooks contract
 
-Implementation target: DSH 0.2.1-rc.2 on Linux/WSL, macOS and Windows.
-This is a DSH-native command-hook system, not a complete Codex compatibility layer.
+This contract targets DSH 0.4.0-rc.2 on Linux/WSL, macOS and Windows.
 
 ## Configuration and activation
 
-Version 2.0 has one execution path: reviewed commands. There is no built-in
-file-memory loader. Definitions are maintained in configuration files, not UI.
-The approval page only lists source cards, opens read-only hook details, and
-permits explicit approval, enable/disable, revoke and refresh.
+Maintain definitions in configuration files. The approval page shows read-only
+details and supports approval, enable/disable, revoke and refresh. The optional
+Cordis service `remote:desktopFiles` opens project and user files on the host.
+When available, `canOpen()` must confirm support before `open({ path })` runs.
+The web client resolves API requests under `document.baseURI`. Write requests
+retain same-origin checks, including HTTP(S) default-port normalization.
 
 `commandHooksEnabled` is a file-only emergency gate, true by default. False
 pauses every command without deleting approvals. `commandHooks` is the optional
@@ -19,6 +20,18 @@ Three sources accumulate in this order, without precedence replacement:
 1. Profile `commandHooks`.
 2. `$DSH_HOME/hooks.json` (default home: `~/.dsh`).
 3. Nearest Git root's `.dsh/hooks.json`; without a Git ancestor, cwd's file.
+
+The host's `profileContext.home` selects the home directory. Without that value
+the plugin follows `dsh-home-paths`. Blank `DSH_HOME` values use the default.
+Nonblank paths retain spaces and expand `~`, `~/` and `~\` against the OS home.
+
+Project discovery starts at `workingDirectory.get(session)`. Each directory or
+worktree change updates the local roots shown on refresh. A non-local
+`workingDirectory.host(session)` skips all command hooks before path lookup.
+A non-local `exec.host` skips pre/post hooks and the native approval hook for
+that call. DSH retains its own policy and approval flow. The plugin correlates
+approvals by agent and call ID because DSH omits the target from the approval
+request. A standalone approval with no matching call uses the session host.
 
 Regular UTF-8 files are required; symlink source files are rejected. Codex
 configuration/trust is not imported. IDs are unique within each source.
@@ -61,7 +74,7 @@ before approving it. The engine does not interpret Markdown as executable hooks.
 | `contextBytes` | 16384 | Model-context cap, integer 1..262144; no unlimited mode |
 | `async` | `false` | Background observation; cannot return decisions or context |
 | `enabled` | `true` | Declaration-level switch; UI also has a separate host-side disable |
-| `subagents` | `false` | Run in child execution contexts; not needed just to observe a root's child lifecycle |
+| `subagents` | `false` | Include sessions with `origin: "subagent"`. Side and rewind sessions are eligible by default |
 | `onError` | `continue` | `continue` or `block`; block only for synchronous gating events |
 | `env` | `{}` | At most 32 explicit environment strings, up to 8192 characters each |
 | `watchFiles` | `[]` | At most 16 paths resolved from execution cwd; included in trust hash |
@@ -79,18 +92,34 @@ Input is matched against the DSH tool name/source, not a Codex alias.
 | `UserPromptSubmit` | `agent/pre-step` | Empty | Only claimed source-kind `user` messages; context or rejection before admission |
 | `PreToolUse` | `tools/pre-execute` | `tool_name` | Deny/cancel/ask; never rewrite logged arguments |
 | `PostToolUse` | `tools/post-execute` | `tool_name` | Add context or turn the result into corrective feedback; cannot undo tool side effects |
-| `PermissionRequest` | `approval/request` | `tool_name` | Deny or delegate to native answerer; allow is not a grant |
-| `Stop` | `agent/turn-stopping` | Empty | A block steers corrective context and continues, at most 3 checks per turn |
+| `PermissionRequest` | `approval/request` | `tool_name` | Runs before ordinary forwarders. Reject, cancel or delegate to native approval |
+| `Stop` | `agent/turn-stopping` | Empty | A block steers corrective context. Additional context alone can also continue the turn. At most 3 checks per turn |
 | `PostCompact` | successful `compaction/end`, drained at pre-step/request | `manual` or `auto` | Context before next request, including same-step overflow retry; no veto |
 | `SessionEnd` | `agent/disposed` | Empty | Observation only; registry disposal, not every idle turn |
-| `SubagentStart` | parent-scoped `subagent/start` | provider name | Observation only |
-| `SubagentStop` | parent-scoped `subagent/end` | provider name | Observation only |
+| `SubagentStart` | tree-root `subagent/start` | provider name | Observation only |
+| `SubagentStop` | tree-root `subagent/end` | provider name | Observation only |
 
-Observation events do not block their publisher even when `async` is omitted.
-An idle manual compaction is observed immediately but its command is deferred
-until the next request; it does not wake the agent. SessionEnd is best-effort:
-process crashes, shutdown order or plugin disposal can prevent its completion.
-Root and child lifecycle semantics are those of DSH, not synthesized Codex events.
+DSH delivers nested child events to the tree root. The direct parent named by
+`parentSessionId` owns the hook, its cwd and its approvals. When that parent
+is itself a subagent, set `subagents: true` to observe the nested run. An
+unavailable named parent causes the event to be skipped. Older events without
+this field use the receiving agent. For v4 headers, absent `origin` means an
+ordinary session. Earlier headers without `origin` use `parentSession` as a
+compatibility fallback.
+
+Cordis registers the approval listener with `prepend: true`. A later prepended
+listener can still run first. DSH can reject before emitting the event, for
+example under `approval: never`. A hook can never grant native permission.
+
+A blocking `Stop` calls `steer()`. Non-blocking context calls `inject()`, which
+queues a next-step message without waking an idle agent. The active loop checks
+that queue after the stopping event and may continue. Return empty stdout to
+observe without extending the turn.
+
+Hot loading uses `ctx.agents.list()` to attach workspace, compaction and child
+observers to live agents. It does not replay startup or past events. An idle
+manual compaction waits for the next request. SessionEnd and both child events
+are best-effort observations. Shutdown or plugin disposal can interrupt them.
 
 All context output is owned by `dsh-command-hooks`. The independent
 `dsh-workspace-context` memory producer is retired; historical messages are not deleted.
@@ -104,12 +133,14 @@ selects the OS family, not the browser's platform. Bash runs with
 Windows probes the PowerShell 7 standard location, PATH and Windows PowerShell
 5.1. Explicit `bash` requires Bash on PATH; explicit `pwsh` on POSIX requires
 PowerShell on PATH. No syntax translation or silent Bash fallback is performed.
-Cwd is the canonical session directory, not the server
-directory. Event data is written as a single JSON object to stdin; no event
-value is interpolated into the command string.
+Commands run in the current canonical local directory. Queued commands are
+skipped if the host or directory changes. Event data travels as one JSON
+object on stdin and is never interpolated into shell code.
 
-Common fields: `hook_event_name`, `session_id`, `cwd`, `event_id`, `model`
-(nullable). Event-specific fields:
+Every input includes `hook_event_name`, `session_id`, `cwd`, `event_id` and
+`model`. The model ID comes from the captured pre-step selection for prompts
+and compactions drained at that step, otherwise from `agent.model.current()`.
+The fallback is `agent.options.model`, then `null`.
 
 - SessionStart: `source`.
 - UserPromptSubmit: `prompt` (text blocks), `turn_id`.
@@ -118,7 +149,9 @@ Common fields: `hook_event_name`, `session_id`, `cwd`, `event_id`, `model`
 - Stop: `turn_id`, `stop_hook_active`.
 - PostCompact: `trigger`.
 - SessionEnd: `reason: "agent-disposed"`.
-- SubagentStart/Stop: `source` (provider), `agent_id`, `run_id`; Stop adds `stop_reason`.
+- SubagentStart and SubagentStop include `source` (provider), `run_id`,
+  `parent_session_id` (also `session_id`) and `agent_id` (child session).
+  SubagentStop adds `stop_reason`.
 
 No Codex transcript path or permission-mode emulation is provided.
 `DSH_HOOK_ACTIVE=1` and `DSH_HOOK_EVENT` are explicit child environment facts.
@@ -198,7 +231,9 @@ This is not a sandbox or a same-OS-user security boundary. See [SECURITY.md](../
 
 ## Limits and durability
 
-- 256 KiB per source document, 64 handlers per source, 1 MiB per event input.
+- Each source has a 256 KiB limit and at most 64 handlers. The 1 MiB JSON input
+  limit applies only after an enabled, approved hook matches the event, session
+  and matcher. Oversized input then fails before launch on gating events.
 - At most 4 running commands across this engine and 64 queued executions.
   Matching handlers run concurrently; returned contexts retain declaration order.
   No guarantee of serial shell side effects is provided.

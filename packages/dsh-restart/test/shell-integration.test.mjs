@@ -36,7 +36,7 @@ test("packed shell restart supports legacy execution and current 0644 Bash execu
   for (const [name, body] of Object.entries({
     pgrep: 'printf "process discovery blocked\\n" >> "$DSH_HOME/isolation.log"\nexit 1',
     systemctl: 'printf "service operation blocked\\n" >> "$DSH_HOME/isolation.log"\nexit 1',
-    curl: 'printf "readiness stub; no network request\\n" >> "$DSH_HOME/isolation.log"\nexit 0',
+    curl: 'printf "readiness stub; no network request\\n" >> "$DSH_HOME/isolation.log"\n[[ "$*" == *http_code* ]] || exit 7\nprintf 401',
     dsh: 'printf "%s\\n" "$@" > "$DSH_HOME/fake-dsh-argv"\n/bin/sleep 1\nprintf "exited\\n" > "$DSH_HOME/fake-dsh-exited"',
   })) {
     const path = join(bin, name);
@@ -57,22 +57,33 @@ test("packed shell restart supports legacy execution and current 0644 Bash execu
     process.env.DSH_HOME = home;
     return home;
   };
-  const assertRestarted = async (home) => {
+  const assertRestarted = async (home, expected = "--profile\nweb\n--no-open\n") => {
     await waitFor(join(home, "dsh-restart.log"), (text) => text.includes("DSH is up"));
     await waitFor(join(home, "fake-dsh-exited"));
-    assert.equal(readFileSync(join(home, "fake-dsh-argv"), "utf8"), "--profile\nweb\n--no-open\n");
+    assert.equal(readFileSync(join(home, "fake-dsh-argv"), "utf8"), expected);
     const isolation = readFileSync(join(home, "isolation.log"), "utf8");
     assert.match(isolation, /process discovery blocked/);
     assert.match(isolation, /no network request/);
   };
   const legacyCall = (home) => execFileSync("/bin/bash", [
     "-c", 'exec "$1" --profile-home "$2"', "legacy-helper", script, home,
-  ], { env: { ...process.env, DSH_RESTART_ALLOWED: "1" }, stdio: "pipe" });
+  ], { env: { ...process.env, DSH_RESTART_ALLOWED: "1" }, stdio: ["ignore", "pipe", "pipe"] });
 
   await t.test("the shipped 0755 script runs through a retained legacy direct-exec caller", async () => {
     const home = homeFor("legacy");
     legacyCall(home);
     await assertRestarted(home);
+  });
+
+  await t.test("manual dev and explicit port keep their launch defaults", async () => {
+    for (const [name, args, expected] of [
+      ["dev", ["dev"], "web\n--no-open\n--port\n18888\n"],
+      ["explicit", ["--port", "8090"], "--profile\nweb\n--no-open\n--port\n8090\n"],
+    ]) {
+      const home = homeFor(name);
+      execFileSync(script, ["--profile-home", home, ...args], { stdio: "ignore" });
+      await assertRestarted(home, expected);
+    }
   });
 
   chmodSync(script, 0o644);
@@ -87,17 +98,34 @@ test("packed shell restart supports legacy execution and current 0644 Bash execu
   });
 
   await t.test("the current handler still runs the real 0644 script through Bash", async () => {
-    const home = homeFor("current");
+    const home = homeFor("current ' & 中文");
+    const original = process.argv;
+    t.after(() => { process.argv = original; });
+    process.argv = [process.execPath, join(home, "dsh/lib/bin.js"), "--profile", "custom", "--patch", "ab' $HOME.yml", "--port", "4500"];
+    // The packed Bash entry delegates to this inert worker, which cannot
+    // signal the test runner, call systemctl or spawn the captured command.
+    writeFileSync(join(fixture.pkg, "lib", "linux-restart.js"), `
+      import { writeFileSync } from "node:fs";
+      export function processStart() { return "123"; }
+      if (import.meta.main) writeFileSync(process.env.DSH_HOME + "/target.json", process.argv[4]);
+    `);
     const commands = [];
     const { apply } = await import(pathToFileURL(join(fixture.pkg, "lib", "index.js")));
     apply({
+      get: name => name === "webServer" ? { getOrigin: () => "http://127.0.0.1:4500" } : undefined,
       commands: { register: (command) => commands.push(command) },
       tools: { register() {} },
       effect: (fn) => { disposers.push(fn()); },
     });
     const result = await commands.find((command) => command.name === "restart").handler({});
     assert.equal(result.kind, "success");
-    await assertRestarted(home);
+    await waitFor(join(home, "target.json"));
+    const plan = JSON.parse(readFileSync(join(home, "target.json")));
+    assert.equal(plan.ownerPid, process.pid);
+    assert.equal(plan.origin, "http://127.0.0.1:4500");
+    assert.equal(plan.home, home);
+    assert.deepEqual(plan.args, [...process.execArgv, ...process.argv.slice(1), "--no-open"]);
+    assert.equal(existsSync(join(home, "isolation.log")), false);
     await waitFor(join(home, "dsh-restart.schedule.status"), (text) => / 0\n$/.test(text));
   });
 });

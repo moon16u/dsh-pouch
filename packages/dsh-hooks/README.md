@@ -19,9 +19,11 @@ Expanded rows show hook type, command, matcher and timeout first; execution mode
 and other details remain under Additional configuration. Revocation sits in the
 expanded row rather than occupying the collapsed list.
 
-The file-opening icon uses the host's native default application, not the browser
-machine's filesystem. Synthetic profile declarations have no file-opening icon.
-Opening a file does not approve or run its hooks.
+Project and user files open in the default application on the DSH host through
+`desktopFiles.open({ path })`. The page remains available without this service.
+The icon is hidden for inline profile declarations and when the opener is missing.
+If the desktop reports it cannot open files, the UI reports this without launching
+an application. Opening a file leaves approvals unchanged.
 
 The state-changing actions are approve, enable/disable and revoke. An unapproved
 toggle expands the four basic fields together with the collapsed Additional
@@ -42,7 +44,16 @@ Maintain hooks in files:
 - User: `$DSH_HOME/hooks.json`, defaulting to `~/.dsh/hooks.json`.
 - Profile: `commandHooks` JSON string in the profile patch.
 
-Sources accumulate; no hook file can grant trust. Approval binds the exact
+DSH supplies the current local working directory. Changing directories or
+entering a worktree refreshes project discovery. Each canonical directory needs
+its own approval, including for user and profile hooks. Sessions and tool calls
+targeting a remote host skip local hooks and retain native tool policy.
+
+`subagents: false` excludes subagent sessions. Side conversations and rewinds
+remain eligible. A non-blocking `Stop` hook that returns context can cause the
+running turn to take another model step. Use empty stdout for observation only.
+
+Sources accumulate. No hook file can grant trust. Approval binds the exact
 normalized definition, canonical execution cwd and explicitly pinned files.
 New or changed definitions stay pending. The host-side enable state and trust
 ledger are separate from source files, and approval UI operations never rewrite
@@ -70,15 +81,15 @@ Published as `@moon16u/dsh-hooks`; the profile entry ID is `dsh-hooks`.
 dsh plugin --profile web add @moon16u/dsh-hooks
 ```
 
-From a checkout, mount the package directory instead so edits apply without
-republishing:
+For local development, link the package directory.
 
 ```bash
 dsh plugin --profile web add "link:/path/to/dsh-pouch/packages/dsh-hooks"
 ```
 
-Restart the DSH host after changing host code, then refresh the browser.
-DSH 0.2.2-rc.1 is the integration target on Linux/WSL, macOS and Windows.
+Hot loading attaches observers to live agents without replaying `SessionStart`
+or earlier events. Start or resume a session to trigger startup hooks.
+DSH 0.4.0-rc.2 is the integration target on Linux/WSL, macOS and Windows.
 `shell: "auto"` (default) uses Bash on Linux/macOS and PowerShell on Windows.
 Windows probes PowerShell 7's standard installation, PATH, then Windows
 PowerShell 5.1. `shell: "bash"` or `"pwsh"` explicitly selects a shell; it must
@@ -86,10 +97,9 @@ be installed in the subprocess execution environment. Existing Bash scripts on
 Windows need `shell: "bash"` and Bash on PATH. Commands are not translated.
 Later DSH versions are not guaranteed compatible. No DSH host patches are required.
 
-Upgrade note: the normalized shell field changes approval fingerprints.
-Previously approved hooks become pending and must be reviewed again; no grants
-are migrated automatically. PowerShell commands invoking a native executable
-must use `exit $LASTEXITCODE` to propagate its exit status (including exit 2).
+When upgrading from a Bash-only release, review pending hooks again because
+the normalized shell field changed their approval fingerprints. PowerShell commands
+invoking a native executable must use `exit $LASTEXITCODE` to propagate its exit status (including exit 2).
 
 ## Tests
 

@@ -9,7 +9,7 @@ let registration;
 const h = (type, props, ...children) => ({ type, props: props ?? {}, children });
 const UI = { Modal: "Modal", Button: "Button", Switch: "Switch" };
 const React = { createElement: h, Fragment: "Fragment", useState: (value) => [value, () => {}], useRef: () => ({ current: 0 }), useId: () => "test-hook-details", useSyncExternalStore: (_, snapshot) => snapshot(), useEffect() {} };
-const browser = { window: { __ModuleLoader__: { load: (value) => { registration = value; } } },
+const browser = { URL, window: { __ModuleLoader__: { load: (value) => { registration = value; } } },
   fetch: () => assert.fail("Unexpected network request") };
 vm.runInNewContext(source, browser);
 const client = registration.factory((id) => {
@@ -28,8 +28,9 @@ const all = (node) => !node || typeof node !== "object" ? [] : [node, ...node.ch
 
 test("browser entry is approval-only and does not use editable config forms", () => {
   assert.equal(registration.id, manifest.name);
-  assert.deepEqual([...client.inject], ["slots", "locale", "remote", "remote.session"]);
-  assert.ok(manifest.dsh.client.inject.includes("@deepseek-ai/dsh-api-session-controller"));
+  assert.deepEqual([...client.inject], ["slots", "locale"]);
+  assert.ok(manifest.dsh.client.inject.includes("@deepseek-ai/dsh-api-workspace-files"));
+  assert.ok(!manifest.dsh.client.inject.includes("@deepseek-ai/dsh-api-session-controller"));
   for (const term of ["SettingsForm", "configForms", "HookEditor", "textarea", '"/validate"', '"/execute"']) assert.ok(!source.includes(term), term);
   for (const retired of ["coreDir", "onStartup", "maxBytes", "profileRows", "updateDocument"]) assert.equal(client[retired], undefined);
 });
@@ -57,7 +58,7 @@ test("source cards show only populated or invalid sources and retain workspace i
 test("refresh registers in the native detail actions and is scoped only to the hooks page", () => {
   const slots = new Map();
   client.apply({ effect: (register) => register(), locale: { register: () => () => {}, bind: () => (key) => key },
-    remote: { session: {} }, slots: { inject: (_, register) => register(), register: (options, component) => slots.set(options.name, { options, component }) } });
+    get: () => undefined, slots: { inject: (_, register) => register(), register: (options, component) => slots.set(options.name, { options, component }) } });
   const action = slots.get("plugins.detail.actions");
   assert.equal(action.component, client.RefreshAction);
   const injected = action.options.inject();
@@ -168,18 +169,32 @@ test("file opening is an explicit separate action; synthetic profile sources hav
   const synthetic = client.HookRow({ ...props, entry: { ...entry, sourceLabel: "profile", source: "profile:web" } });
   assert.ok(!all(synthetic).some((node) => node.props.title === "openSource"));
 });
-test("native file opener passes only the source path and reports rejected opens", async () => {
-  let options; let request;
+test("desktopFiles is optional and only opens the source path after a successful probe", async () => {
+  let options; let desktopFiles; const requests = [];
   const ctx = { effect: (register) => register(), locale: { register: () => () => {}, bind: () => (key) => key },
     slots: { inject: (_, register) => register(), register: (value) => { options = value; } },
-    remote: { session: { openWorkspacePath: async (value) => { request = value; return { ok: true }; } } } };
+    get: (name) => { assert.equal(name, "remote:desktopFiles"); return desktopFiles; } };
   client.apply(ctx);
-  await options.inject().openSource(entry.source);
-  assert.equal(request.path, entry.source); assert.deepEqual(Object.keys(request), ["path"]);
-  ctx.remote.session = { openWorkspacePath: async () => ({ ok: false, error: { message: "cannot open" } }) };
-  await assert.rejects(options.inject().openSource(entry.source), /cannot open/);
-  ctx.remote.session = {};
   assert.equal(options.inject().openSource, undefined);
+  desktopFiles = {};
+  assert.equal(options.inject().openSource, undefined);
+  desktopFiles.open = async (value) => { requests.push(value); return { ok: true, value: { opened: true } }; };
+  for (const capability of [{ ok: false }, { ok: true, value: false }]) {
+    desktopFiles.canOpen = async () => capability;
+    await assert.rejects(options.inject().openSource(entry.source), /openUnavailable/);
+  }
+  assert.equal(requests.length, 0);
+  desktopFiles.canOpen = async () => ({ ok: true, value: true });
+  await options.inject().openSource(entry.source);
+  assert.deepEqual(requests.map((value) => ({ ...value })), [{ path: entry.source }]);
+  delete desktopFiles.canOpen;
+  desktopFiles.open = async () => ({ ok: false, error: { message: "cannot open" } });
+  await assert.rejects(options.inject().openSource(entry.source), /cannot open/);
+});
+
+test("Hooks leaves the native detail layout intact and uses the DSH code font", () => {
+  assert.doesNotMatch(source, /data-plugin-item-detail|--dsw-font-mono/);
+  assert.ok(source.includes("var(--ds-font-family-code, monospace)"));
 });
 test("unapproved toggle opens review rather than granting trust or running commands", () => {
   let reviewed = false;
@@ -278,4 +293,37 @@ test("expanded modal is viewport bounded and only its body scrolls", () => {
   assert.match(body, /overflow-y:auto/);
   assert.match(body, /overscroll-behavior:contain/);
   assert.match(rule(".wh-modal-content>:last-child>*"), /flex-shrink:0/, "expanded event cards must overflow, not shrink and clip");
+});
+
+
+test("status, workspace queries and approval writes follow the document base path", async () => {
+  const calls = [];
+  const fetch = browser.fetch;
+  const original = React.useEffect;
+  const control = client.createRefreshControl();
+  let refresh;
+  browser.document = { baseURI: "https://example.test/prefix/web/" };
+  browser.fetch = async (url, options) => {
+    calls.push([url, options.method ?? "GET", options.credentials]);
+    const result = url.endsWith("/review") ? { entry, nonce: "once" } : { ...view, roots: [entry.cwd, "/a b"] };
+    return { ok: true, json: async () => result };
+  };
+  try {
+    React.useEffect = (setup, dependencies) => { if (dependencies.length) setup(); };
+    control.connect = (callback) => { refresh = callback; };
+    client.ApprovalPage({ t: (key) => key, refreshControl: control });
+    await refresh();
+    await client.approveHook(entry);
+    const prefix = "https://example.test/prefix/web" + API;
+    assert.deepEqual(calls, [
+      [prefix + "/status", "GET", "same-origin"],
+      [prefix + "/status?cwd=%2Fa%20b", "GET", "same-origin"],
+      [prefix + "/review", "POST", "same-origin"],
+      [prefix + "/action", "POST", "same-origin"],
+    ]);
+  } finally {
+    React.useEffect = original;
+    browser.fetch = fetch;
+    delete browser.document;
+  }
 });

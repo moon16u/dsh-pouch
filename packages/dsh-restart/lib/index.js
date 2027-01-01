@@ -1,8 +1,8 @@
 import { join } from "node:path";
-import { homedir } from "node:os";
+import { currentDshHome, webLaunchPlan } from "./launch-plan.js";
 import { accessSync, constants, readFileSync, statSync, mkdirSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { processStart } from "./linux-restart.js";
 import { fileURLToPath } from "node:url";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 
@@ -19,29 +19,6 @@ const FAILURE_MARKER = "restart-failed.json";
 // Stop surfacing a failure notice after this long — the marker may survive if
 // the user never restarts successfully again, and an ancient failure is noise.
 const FAILURE_NOTICE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-
-function currentDshHome() {
-  return process.env.DSH_HOME || join(homedir(), ".dsh");
-}
-
-function stripTrailingSlash(path) {
-  return path.length > 1 && path.endsWith("/") ? path.replace(/\/+$/, "") : path;
-}
-
-/**
- * Build the script arguments naming the instance to restart.
- *
- * The script has its own defaults (`~/.dsh`, or `~/.dsh-dev` for `dev`), and
- * those defaults are wrong for any instance running on another home. The mode
- * word is only kept where it still adds something: `dev` also selects the dev
- * port, since the dev instance is identified by its home, not by a flag.
- */
-function restartTargetArgs(dshHome) {
-  const home = stripTrailingSlash(dshHome);
-  const devHome = join(homedir(), ".dsh-dev");
-  if (home === devHome) return ["dev", "--profile-home", home];
-  return ["--profile-home", home];
-}
 
 function shellQuote(value) {
   return "'" + String(value).replaceAll("'", "'\\''") + "'";
@@ -75,17 +52,18 @@ function schedulingFailure(dshHome, attempt, reason, logPath, publish) {
   return failure;
 }
 
-function scheduleDetachedRestart(delayMs = FIXED_DELAY_MS, sessionId, track = () => {}, publish = () => {}) {
-  const dshHome = currentDshHome();
-  const attempt = { id: randomUUID(), sessionId };
+function scheduleDetachedRestart(plan, delayMs, track, publish) {
+  const { home: dshHome, id, sessionId } = plan;
+  const attempt = { id, sessionId };
+  const start = processStart(plan.ownerPid);
   const statusPath = join(dshHome, "dsh-restart.schedule.status");
   const scheduleLog = join(dshHome, "dsh-restart.schedule.log");
   const helperLog = join(dshHome, "dsh-restart-helper.log");
-  const args = restartTargetArgs(dshHome)
+  const args = ["--profile-home", dshHome, "--target-plan", plan.executable, JSON.stringify({ ...plan, start, entryIndex: process.execArgv.length })]
     .map(shellQuote)
     .join(" ");
   accessSync(SCRIPT, constants.R_OK);
-  execFileSync("/bin/bash", ["-n", SCRIPT], { stdio: "pipe" });
+  execFileSync("/bin/bash", ["-n", SCRIPT], { stdio: ["ignore", "pipe", "pipe"] });
   const helper = `#!/usr/bin/env bash
 # Detached restart helper written by @moon16u/dsh-restart.
 # Record the launcher result even when bash cannot open the installed script.
@@ -97,9 +75,9 @@ report_exit() {
 trap report_exit EXIT
 printf '%s running\\n' ${shellQuote(attempt.id)} > ${shellQuote(statusPath)}
 sleep ${Math.max(0, Number(delayMs) || 0) / 1000}
-/bin/bash ${shellQuote(SCRIPT)} ${args} >> ${shellQuote(scheduleLog)} 2>&1
+DSH_RESTART_DETACHED=1 /bin/bash ${shellQuote(SCRIPT)} ${args} >> ${shellQuote(scheduleLog)} 2>&1
 `;
-  const helperPath = join(dshHome, "dsh-restart-helper.sh");
+  const helperPath = join(dshHome, `dsh-restart-helper-${plan.ownerPid}.sh`);
   mkdirSync(dshHome, { recursive: true });
   writeFileSync(helperPath, helper, { mode: 0o700 });
   // Test/ops safety valve: with DSH_RESTART_DRY_RUN=1 the helper file is
@@ -120,7 +98,7 @@ sleep ${Math.max(0, Number(delayMs) || 0) / 1000}
   command -v "$dependency" >/dev/null || { printf 'Missing restart dependency: %s\\n' "$dependency" >&2; exit 127; }
 done
 nohup setsid env DSH_RESTART_ALLOWED=1 DSH_HOME=${shellQuote(dshHome)} /bin/bash ${shellQuote(helperPath)} >>${shellQuote(helperLog)} 2>&1 < /dev/null &`;
-  execFileSync("/bin/bash", ["-c", launch], { stdio: "pipe" });
+  execFileSync("/bin/bash", ["-c", launch], { stdio: ["ignore", "pipe", "pipe"] });
   const deadline = Date.now() + delayMs + 5000;
   const timer = setInterval(() => {
     try {
@@ -152,15 +130,15 @@ nohup setsid env DSH_RESTART_ALLOWED=1 DSH_HOME=${shellQuote(dshHome)} /bin/bash
   return helperPath;
 }
 
-function readFailure(liveFailure) {
+function readFailure(liveFailure, home) {
   const latest = liveFailure();
   if (latest && Date.now() - Date.parse(latest.time) <= FAILURE_NOTICE_MAX_AGE_MS) return latest;
-  const path = join(currentDshHome(), FAILURE_MARKER);
+  const path = join(home, FAILURE_MARKER);
   if (Date.now() - statSync(path).mtimeMs > FAILURE_NOTICE_MAX_AGE_MS) return null;
   return JSON.parse(readFileSync(path, "utf8"));
 }
 
-function registerFailureStatus(ctx, liveFailure) {
+function registerFailureStatus(ctx, liveFailure, home) {
   ctx.inject(["connection"], (scope) => {
     const connection = scope.get ? scope.get("connection") : scope.connection;
     if (typeof connection?.fetch?.register !== "function") return;
@@ -172,7 +150,7 @@ function registerFailureStatus(ctx, liveFailure) {
       fetch() {
         let failure = null;
         try {
-          const marker = readFailure(liveFailure);
+          const marker = readFailure(liveFailure, home);
           if (marker?.source === "schedule") failure = marker;
         } catch {
           // No marker, a partial write, or an unavailable home means no notice.
@@ -197,19 +175,19 @@ function registerFailureStatus(ctx, liveFailure) {
 // this covers the "user fixed it manually, DSH came up much later" gap where
 // nobody ever looked at the browser again. Returns "" (contributes nothing)
 // whenever the marker is absent or stale; must never throw into assembly.
-function failureNoticeSection(liveFailure) {
+function failureNoticeSection(liveFailure, home) {
   return {
     name: "dsh-restart:failure-notice",
     order: 190,
     text: () => {
       try {
-        const m = readFailure(liveFailure);
+        const m = readFailure(liveFailure, home);
         if (!m) return "";
         if (m.source === "schedule") {
           return [
             "系统提示：上一次 DSH 重启调度失败。请在回复开头用一句话告知用户。",
             `失败时间 ${m.time ?? "未知"}；原因：${m.reason ?? "未知"}。`,
-            `日志：${m.logPath ?? join(currentDshHome(), "dsh-restart.schedule.log")}。`,
+            `日志：${m.logPath ?? join(home, "dsh-restart.schedule.log")}。`,
           ].join("\n");
         }
         const retries = Number(m.retryCount) || 0;
@@ -217,7 +195,7 @@ function failureNoticeSection(liveFailure) {
           "系统提示：上一次 DSH 自动重启曾失败，且此后还没有一次成功的重启将其清除。",
           `失败时间 ${m.time ?? "未知"}；原因：${m.reason ?? "未知"}；报错页上的“重新启动”按钮已被按下 ${retries} 次。`,
           "请在回复的开头用一句话告知用户此事（例如提醒其浏览器里可能还开着报错页）。",
-          `细节可查看 ${m.logPath ?? join(currentDshHome(), "dsh-restart-error-server.log")} 与同目录的 ${FAILURE_MARKER}；一次成功的重启会自动删除该标记。`,
+          `细节可查看 ${m.logPath ?? join(home, "dsh-restart-error-server.log")} 与同目录的 ${FAILURE_MARKER}；一次成功的重启会自动删除该标记。`,
         ].join("\n");
       } catch {
         return "";
@@ -230,6 +208,7 @@ export function apply(ctx) {
   if (ctx.get?.("profileContext")?.name === "desktop") {
     throw new Error("dsh-restart is Web-only. DeepSeek Harness Desktop on Windows/macOS is not supported; quit and reopen the desktop application.");
   }
+  const home = currentDshHome(ctx.get?.("profileContext")?.home);
   const monitors = new Set();
   let scheduling = false;
   let latestFailure = null;
@@ -246,15 +225,15 @@ export function apply(ctx) {
   // so when the system-prompt row activates after this one, ctx.get returns
   // undefined and the section would be dropped for the whole process.
   if (typeof ctx.inject === "function") {
-    registerFailureStatus(ctx, liveFailure);
+    registerFailureStatus(ctx, liveFailure, home);
     ctx.inject(["systemPrompt"], (scope) => {
       const systemPrompt = scope.get ? scope.get("systemPrompt") : scope.systemPrompt;
-      if (systemPrompt) systemPrompt.section(failureNoticeSection(liveFailure));
+      if (systemPrompt) systemPrompt.section(failureNoticeSection(liveFailure, home));
     });
   } else {
     try {
       const systemPrompt = ctx.get ? ctx.get("systemPrompt") : undefined;
-      if (systemPrompt) systemPrompt.section(failureNoticeSection(liveFailure));
+      if (systemPrompt) systemPrompt.section(failureNoticeSection(liveFailure, home));
     } catch {
       // Test doubles and exotic runtimes: the notice is best-effort.
     }
@@ -272,15 +251,15 @@ export function apply(ctx) {
       let helperPath;
       if (process.platform === "win32" || process.platform === "darwin") {
         const { scheduleNativeRestart } = await import("./native-restart.js");
-        helperPath = await scheduleNativeRestart(ctx, currentDshHome(), agent?.session?.id, FIXED_DELAY_MS, track, publish);
+        helperPath = await scheduleNativeRestart(ctx, home, agent?.session?.id, FIXED_DELAY_MS, track, publish);
       } else {
-        helperPath = scheduleDetachedRestart(FIXED_DELAY_MS, agent?.session?.id, track, publish);
+        helperPath = scheduleDetachedRestart(webLaunchPlan(ctx, home, agent?.session?.id), FIXED_DELAY_MS, track, publish);
       }
       return { ok: true, text: `DSH restart scheduled in ${FIXED_DELAY_MS / 1000}s. Helper: ${helperPath}` };
     } catch (error) {
       return {
         ok: false,
-        text: `Failed to schedule DSH restart: ${errorText(error)}. Logs: ${join(currentDshHome(), "dsh-restart-helper.log")} and ${join(currentDshHome(), "dsh-restart.schedule.log")}`,
+        text: `Failed to schedule DSH restart: ${errorText(error)}. Logs: ${join(home, "dsh-restart-helper.log")} and ${join(home, "dsh-restart.schedule.log")}`,
       };
     } finally {
       scheduling = false;
@@ -305,7 +284,7 @@ export function apply(ctx) {
 
   ctx.tools.register(defineTool({
     name: "dsh_restart",
-    description: "Schedule a DSH restart in exactly 3 seconds. Returns immediately; DSH will restart automatically and the conversation will resume after reload. Use this when the user asks to restart DSH/current process. This tool has no parameters; the delay is fixed at 3000ms (3s) and cannot be changed.",
+    description: "Schedule a DSH restart in exactly 3 seconds. Returns after scheduling. Conversation recovery after reload depends on host policy. Use this when the user asks to restart DSH/current process. This tool has no parameters; the delay is fixed at 3000ms (3s) and cannot be changed.",
     parameters: {},
     output: {
       schema: {

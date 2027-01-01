@@ -1,8 +1,10 @@
 # Platform contract and official source
 
-Source snapshot: DeepSeek Harness
+Native integration tests use `@deepseek-ai/dsh-subprocess-local@0.4.0-rc.2`.
+Hooks use the local DSH subprocess provider and skip non-local targets.
+The reference links below document the original platform implementation in
+DeepSeek Harness
 `687f282e8625c6b8d11ff58211a90524be2e4317` (master, inspected 2026-10-22).
-Native integration dependency: `@deepseek-ai/dsh-subprocess-local@0.2.1-rc.2`.
 
 ## Official references
 

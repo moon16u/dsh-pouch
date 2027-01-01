@@ -38,10 +38,7 @@ test("browser module loader registers the same identity as the package manifest"
   assert.equal(typeof registration.factory, "function");
 });
 
-test("lockfiles and platform workflow refer to the renamed package", () => {
-  const lock = JSON.parse(read("package-lock.json"));
-  assert.equal(lock.name, manifest.name);
-  assert.equal(lock.packages[""].name, manifest.name);
+test("workspace lockfile and platform workflow refer to the renamed package", () => {
   assert.match(read("../../pnpm-lock.yaml"), /^  packages\/dsh-restart:$/m);
   const workflow = read("../../.github/workflows/restart-platforms.yml");
   assert.ok(workflow.includes("'packages/dsh-restart/**'"));

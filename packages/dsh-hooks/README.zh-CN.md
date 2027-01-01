@@ -17,8 +17,9 @@
 Hook 类型、命令、匹配器、超时四项；执行方式等其余字段在“更多配置”中，
 撤销批准保留在展开区域，不占用折叠列表。
 
-配置文件入口调用宿主的默认应用，不是浏览器所在设备的文件系统；Profile 内联声明
-没有文件入口。打开文件不会批准或执行钩子。
+项目和用户配置文件通过 `desktopFiles.open({ path })` 在 DSH 宿主的默认应用中打开。
+Profile 内联声明和缺少打开服务的环境会隐藏文件入口，审批页仍可使用。
+宿主报告无法打开文件时，页面会提示用户。打开文件不会批准或执行钩子。
 
 状态操作只有批准、启停和撤销批准。点击未批准钩子的药丸开关，会展开四项基本信息和
 折叠的“更多配置”，此时尚未启用；点击下方“批准”即批准并启用，不重复展示配置，
@@ -35,6 +36,14 @@ Hook 类型、命令、匹配器、超时四项；执行方式等其余字段在
 - 项目：最近 Git 根目录的 `.dsh/hooks.json`；没有 Git 上级时使用会话目录。
 - 用户：`$DSH_HOME/hooks.json`，默认 `~/.dsh/hooks.json`。
 - Profile：profile patch 中的 `commandHooks` JSON 字符串。
+
+项目配置发现、命令执行和审批都使用会话当前的本地工作目录。切换目录或进入
+Worktree 后，新的规范化目录需单独批准钩子，包括用户和 Profile 声明。
+会话或工具调用指向远程执行主机时，跳过本地钩子，工具仍受 DSH 原生策略约束。
+
+`subagents: false` 排除子智能体会话，侧会话和回退会话仍可匹配。
+`Stop` 即使不阻断，只要返回附加上下文，也可能让当前回合继续下一次模型调用。
+仅需观察时请保持标准输出为空。
 
 三类来源累加，任何定义文件都不能授予信任。批准绑定精确定义、实际执行目录和指定的
 固定内容文件；定义或文件内容变化后需重新批准。界面只更新宿主的审批与启停账本，
@@ -63,14 +72,15 @@ dsh plugin --profile web add @moon16u/dsh-hooks
 dsh plugin --profile web add "link:/path/to/dsh-pouch/packages/dsh-hooks"
 ```
 
-宿主代码更新后重启 DSH，再刷新页面。集成目标为 DSH 0.2.2-rc.1，
+热加载会为现有 Agent 补建监听，不重放 `SessionStart` 或之前的事件。
+新建或恢复会话时才会触发启动钩子。集成目标为 DSH 0.4.0-rc.2，
 支持 Linux/WSL、macOS 和 Windows。默认 `shell: "auto"` 在 Linux/macOS 使用 Bash，
 Windows 依次查找 PowerShell 7 标准安装路径、PATH、Windows PowerShell 5.1。
 `shell: "bash"` 或 `"pwsh"` 可显式指定；相应 shell 必须安装在 subprocess 执行环境中。
 Windows 上保留 Bash 脚本时需设置 `shell: "bash"` 并保证 Bash 在 PATH 中；
 命令语法不会自动转换。不保证未经验证的后续宿主版本兼容。无需修改 DSH 宿主本身。
 
-升级后归一化定义新增 shell 字段，原有批准指纹失效，钩子需重新审阅批准，不自动迁移授权。
+从仅支持 Bash 的旧版升级时，归一化定义新增 shell 字段，原有批准指纹失效，需重新审批。
 PowerShell 调用原生程序时需用 `exit $LASTEXITCODE` 传递退出码，包括阻断用的退出码 2。
 
 ## 测试

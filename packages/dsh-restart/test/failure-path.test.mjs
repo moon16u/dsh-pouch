@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -51,12 +51,13 @@ function runFailureBranch(home) {
     "PORT=1",
     `PROFILE_HOME=${JSON.stringify(home)}`,
     "NODE_BIN=/bin/false",
+    "curl() { return 1; }",
     failureFunction(),
     'serve_error_page_and_fail "test failure"',
     "",
   ].join("\n"));
   try {
-    execFileSync("/bin/bash", [runner], { stdio: "pipe" });
+    execFileSync("/bin/bash", [runner], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, DSH_HOME: home } });
     return 0;
   } catch (error) {
     return error.status ?? -1;
@@ -75,7 +76,7 @@ test("first failure writes the marker and starts the fallback (no set -e abort)"
     assert.equal(marker.retryCount, 0);
     assert.equal(marker.lastRetryAt, "");
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    renameSync(home, `${home}.recovered`);
   }
 });
 
@@ -92,6 +93,6 @@ test("a repeated failure preserves the retry counter and the last retry time", (
     assert.equal(marker.retryCount, 4);
     assert.equal(marker.lastRetryAt, "2026-10-18T01:00:00");
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    renameSync(home, `${home}.recovered`);
   }
 });

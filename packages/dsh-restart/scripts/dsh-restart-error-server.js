@@ -10,7 +10,7 @@
 // 相关日志尾部），并提供“重新启动 DSH”按钮形成自愈闭环。
 //
 // 端口契约（务必维持）：
-//   * 只监听 127.0.0.1:$PORT，绝不常驻 —— retry 时先自杀释放端口再重跑
+//   * 只监听 127.0.0.1:$PORT，持续占用端口直到退出。重试时先释放端口再重跑
 //     dsh-restart.sh，避免占端口导致后续真 DSH 起不来（EADDRINUSE 死锁）。
 //   * 绑定失败（例如真 DSH 抢先起来了）→ 打日志后退出，绝不重试。
 //
@@ -145,7 +145,7 @@ code { font-family: ui-monospace, Consolas, monospace; background: #12151a; bord
 `;
 
 function renderPage(cfg, sections) {
-  const argsStr = JSON.stringify(cfg.args || []);
+
   const retryCount = cfg.retryCount || 0;
   return `<!doctype html>
 <html lang="zh-CN">
@@ -167,7 +167,7 @@ function renderPage(cfg, sections) {
       <tr><td>失败时间</td><td>${esc(fmtTime(cfg.time))}</td></tr>
       <tr><td>模式 / 端口</td><td>${esc(cfg.mode || "?")} / ${esc(String(cfg.port))}</td></tr>
       <tr><td>配置目录</td><td><code>${esc(cfg.profileHome)}</code></td></tr>
-      <tr><td>已自动重试</td><td>${retryCount} 次${cfg.lastRetryAt ? `（最近 ${esc(fmtTime(cfg.lastRetryAt))}）` : ""}</td></tr>
+      <tr><td>已请求重试</td><td>${retryCount} 次${cfg.lastRetryAt ? `（最近 ${esc(fmtTime(cfg.lastRetryAt))}）` : ""}</td></tr>
     </table>
   </div>
 
@@ -193,9 +193,7 @@ function renderPage(cfg, sections) {
   <div class="card manual">
     <strong style="color:#cdd3de;">🛠️ 手动恢复（终端）</strong>
     <p>本报错页服务正占用端口 ${esc(String(cfg.port))}，直接启动 DSH 会因端口被占而失败。请先停掉它：</p>
-    <p><code>kill ${process.pid}</code> &nbsp;或&nbsp; <code>pkill -f dsh-restart-error-server.js</code></p>
-    <p>然后再手动重启：</p>
-    <p><code>bash ${esc(cfg.scriptPath)} ${esc(argsStr.slice(1, -1))}</code></p>
+    <p>请停止此错误页进程（PID <code>${process.pid}</code>），然后使用原来的 DSH 启动命令和固定端口。请去掉一次性参数 <code>--from-default-profile</code> 及其值。</p>
   </div>
 </main>
 </body>
@@ -232,7 +230,8 @@ function renderRetried() {
     var t = setInterval(function () {
       n++;
       if (n > 150) { clearInterval(t); document.getElementById('status').textContent = '超过 3 分钟仍未恢复，请手动刷新或到终端检查日志。'; return; }
-      fetch('/', { cache: 'no-store' }).then(function () {
+      fetch('/', { cache: 'no-store' }).then(function (response) {
+        if (!response.ok && response.status !== 401) { okStreak = 0; return; }
         okStreak++;
         if (okStreak >= 2) { clearInterval(t); location.href = '/'; }
       }).catch(function () { okStreak = 0; });

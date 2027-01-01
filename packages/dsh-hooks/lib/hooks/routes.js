@@ -27,8 +27,9 @@ export function registerRoutes(ctx, engine) {
     // The authenticated carrier retains the actual Host and Origin headers.
     const origin = new URL(request.headers.get("origin") ?? "about:blank");
     const authority = request.headers.get("host") ?? url.host;
-    if (request.method !== "POST" || !["http:", "https:"].includes(origin.protocol) || origin.host !== authority ||
-        origin.username || origin.password ||
+    if (request.method !== "POST" || !["http:", "https:"].includes(origin.protocol) ||
+        origin.username || origin.password || /[\s@/?#\\]/.test(authority) ||
+        origin.host !== new URL(`${origin.protocol}//${authority}`).host ||
         request.headers.get("sec-fetch-site") === "cross-site" ||
         request.headers.get("x-dsh-hook-ui") !== "1" ||
         request.headers.get("content-type")?.split(";")[0] !== "application/json") {

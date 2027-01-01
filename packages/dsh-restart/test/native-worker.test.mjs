@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runNativeRestart, validateNativePlan } from "../lib/native-worker.js";
+import { runNativeRestart, validateNativePlan, webResponds } from "../lib/native-worker.js";
 
 function fixture(t) {
   const home = mkdtempSync(join(tmpdir(), "_tmp_native-worker-"));
@@ -87,4 +87,15 @@ test("startup timeout retains the replacement PID so retry cannot duplicate it",
   const failure = JSON.parse(readFileSync(marker, "utf8"));
   assert.match(failure.reason, /30 seconds/);
   assert.equal(failure.nativePlan.ownerPid, 22);
+});
+
+test("an error page occupies the port but only a successful response or 401 counts as ready", async () => {
+  for (const code of [200, 401, 404, 503]) {
+    const transport = (_url, _options, respond) => Object.assign(new EventEmitter(), {
+      end() { respond({ statusCode: code, resume() {} }); },
+    });
+    const origin = "https://[::1]:4343";
+    assert.equal(await webResponds(origin, false, transport), true);
+    assert.equal(await webResponds(origin, true, transport), code === 200 || code === 401);
+  }
 });

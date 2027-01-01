@@ -4,6 +4,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkRestartArgs } from "./launch-plan.js";
 import { nativeEnvironment } from "./native-restart.js";
 
 const ERROR_SERVER = fileURLToPath(new URL("../scripts/dsh-restart-error-server.js", import.meta.url));
@@ -18,15 +19,16 @@ export function processAlive(pid) {
   }
 }
 
-export function webResponds(origin) {
+export function webResponds(origin, readiness = false, transport) {
   return new Promise((resolve) => {
     const url = new URL(origin);
-    const request = url.protocol === "https:" ? httpsRequest : httpRequest;
+    const request = transport ?? (url.protocol === "https:" ? httpsRequest : httpRequest);
     // This credential-free probe addresses the application's own listener,
     // including local TLS configurations using a self-signed certificate.
-    const req = request(url, { method: "GET", timeout: 1000, rejectUnauthorized: false }, (res) => {
+    const req = request(url, { method: "GET", agent: false, timeout: 1000, rejectUnauthorized: false }, (res) => {
       res.resume();
-      resolve(true); // DSH's unauthenticated 401 is a healthy listener.
+      // Any response blocks a second launch. A 503 error page is never ready.
+      resolve(!readiness || res.statusCode === 401 || (res.statusCode >= 200 && res.statusCode < 300));
     });
     req.on("timeout", () => req.destroy());
     req.on("error", () => resolve(false));
@@ -40,7 +42,11 @@ export function validateNativePlan(plan) {
     || typeof plan.home !== "string" || typeof plan.cwd !== "string" || typeof plan.origin !== "string") {
     throw new Error("Invalid native restart plan.");
   }
-  if (!["http:", "https:"].includes(new URL(plan.origin).protocol)) throw new Error("Invalid native restart origin.");
+  const origin = new URL(plan.origin);
+  if (!["http:", "https:"].includes(origin.protocol) || origin.username || origin.password || origin.port === "0") {
+    throw new Error("Invalid native restart origin.");
+  }
+  checkRestartArgs(plan.args);
   return plan;
 }
 
@@ -78,8 +84,9 @@ export async function runNativeRestart(plan, internals = {}) {
   let previousPid = plan.ownerPid;
   const env = nativeEnvironment(process.env, plan.home, plan.platform);
   try {
-    // appExit has a 5s bound in the official CLI. Allow more time, but never
-    // kill a process or start a competing instance if shutdown did not finish.
+    // appExit calls shutdown.shutdown(code). Its 5s timer bounds disposal only.
+    // Successful disposal sets exitCode and leaves Node to drain open handles.
+    // Our independent deadline prevents launching while the owner is still alive.
     for (let n = 0; n < 40 && alive(plan.ownerPid); n++) await pause(250);
     if (alive(plan.ownerPid)) throw new Error("The original DSH host did not exit within 10 seconds; no replacement was started.");
     if (await responds(plan.origin)) throw new Error("The Web port is already occupied; no competing DSH instance was started.");
@@ -104,25 +111,17 @@ export async function runNativeRestart(plan, internals = {}) {
     previousPid = child.pid;
     child.unref();
     writeFileSync(join(plan.home, "dsh-restart.pid"), String(child.pid));
-    for (let n = 0; n < 60; n++) {
+    await waitForWeb(plan, child.pid, { ...internals, alive: (pid) => {
       if (spawnError) throw spawnError;
-      if (ended || !alive(child.pid)) throw new Error("The replacement DSH process exited during startup.");
-      if (await responds(plan.origin)) {
-        if (ended) throw new Error("The replacement DSH process exited during startup.");
-        const marker = join(plan.home, "restart-failed.json");
-        // Preserve the previous diagnostic instead of destroying it.
-        if (existsSync(marker)) renameSync(marker, join(plan.home, `restart-failed.${plan.id}.resolved.json`));
-        return;
-      }
-      await pause(500);
-    }
-    throw new Error("The replacement DSH Web server did not become ready within 30 seconds.");
+      return !ended && alive(pid);
+    } });
+    return true;
   } catch (error) {
     const marker = persistFailure(plan, error.message, previousPid);
     console.error("[dsh-restart]", error.message);
     // An existing host/foreign listener must never be displaced by an error page.
     const origin = new URL(plan.origin);
-    if (internals.errorPage !== false && origin.protocol === "http:" && !await responds(plan.origin)) {
+    if (internals.errorPage !== false && origin.protocol === "http:" && origin.hostname === "127.0.0.1" && !alive(previousPid) && !await responds(plan.origin)) {
       const fd = openSync(join(plan.home, "dsh-restart-error-server.log"), "a", 0o600);
       try {
         const child = spawnChild(plan.executable, [ERROR_SERVER, "--config", marker], {
@@ -132,5 +131,20 @@ export async function runNativeRestart(plan, internals = {}) {
         child.unref();
       } finally { closeSync(fd); }
     }
+    return false;
   }
+}
+
+export async function waitForWeb(plan, pid, { alive = processAlive, responds = webResponds, sleep: pause = sleep, ownsPort } = {}) {
+  for (let n = 0; n < 60; n++) {
+    if (!alive(pid)) throw new Error("The replacement DSH process exited during startup.");
+    if (await responds(plan.origin, true) && (!ownsPort || ownsPort(pid, plan.origin))) {
+      if (!alive(pid)) throw new Error("The replacement DSH process exited during startup.");
+      const marker = join(plan.home, "restart-failed.json");
+      if (existsSync(marker)) renameSync(marker, join(plan.home, `restart-failed.${plan.id}.resolved.json`));
+      return;
+    }
+    await pause(500);
+  }
+  throw new Error("The replacement DSH Web server did not become ready within 30 seconds.");
 }

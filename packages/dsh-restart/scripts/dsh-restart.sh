@@ -24,15 +24,8 @@
 # immediately. The worker performs the kill/start sequence and writes progress
 # to ~/.dsh/dsh-restart.log (prod) or ~/.dsh-dev/dsh-restart.log (dev).
 #
-# If the new DSH process dies during startup, or never becomes ready within
-# 30s, the worker starts a detached single-file error page service
-# (dsh-restart-error-server.js) on the target port, so refreshing the browser
-# tab shows a real failure report (reason + log tails) instead of a bare
-# connection error. That service always exits by itself: its retry button
-# first kills it (releasing the port) before rerunning this script, and it
-# quits immediately if the port is taken by something else — so it can never
-# block a later manual DSH start. Its state file is
-# $PROFILE_HOME/restart-failed.json; a successful restart removes it.
+# If startup fails, the worker may serve a local HTTP error page. It holds
+# the port until retry or exit. See restart-failed.json for diagnostics.
 #
 # Usage:
 #   dsh-restart.sh                     # ~/.dsh on port 3080 (dsh --profile web)
@@ -91,15 +84,31 @@ MODE="prod"
 PORT_ARG=""
 PROFILE_HOME_ARG=""
 EXTRA_ARGS=()
+TARGET_NODE=""
+TARGET_PLAN=""
+WORKER="$(cd "$(dirname "$0")" && pwd)/../lib/linux-restart.js"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --target-plan)
+      TARGET_NODE="${2:?missing Node executable}"
+      TARGET_PLAN="${3:?missing target plan}"
+      shift 3
+      ;;
     --delay)
       DELAY_MS="${2:-0}"
       shift 2
       ;;
+    --from-default-profile|--from-default-profile=*)
+      echo "error: cannot restart with --from-default-profile" >&2
+      exit 1
+      ;;
+    --port=*)
+      PORT_ARG="${1#--port=}"
+      shift
+      ;;
     --port)
-      PORT_ARG="${2:-}"
+      PORT_ARG="${2:?missing port}"
       shift 2
       ;;
     --profile-home)
@@ -121,14 +130,24 @@ done
 # mode default would restart ~/.dsh whenever an instance ran on any other home.
 if [[ -n "$PROFILE_HOME_ARG" ]]; then
   PROFILE_HOME="$PROFILE_HOME_ARG"
-elif [[ -n "${DSH_HOME:-}" ]]; then
+elif [[ "${DSH_HOME:-}" =~ [^[:space:]] ]]; then
   PROFILE_HOME="$DSH_HOME"
 elif [[ "$MODE" == "dev" ]]; then
   PROFILE_HOME="$HOME/.dsh-dev"
 else
   PROFILE_HOME="$HOME/.dsh"
 fi
+case "$PROFILE_HOME" in
+  '~') PROFILE_HOME="$HOME" ;;
+  '~/'*|'~\'*) PROFILE_HOME="$HOME/${PROFILE_HOME:2}" ;;
+  /*) ;;
+  *) PROFILE_HOME="$PWD/$PROFILE_HOME" ;;
+esac
 PROFILE_HOME="${PROFILE_HOME%/}"
+if [[ -n "$PORT_ARG" ]] && ! [[ "$PORT_ARG" =~ ^[1-9][0-9]{0,4}$ && "$PORT_ARG" -le 65535 ]]; then
+  echo "error: restart requires a fixed Web port (1-65535)" >&2
+  exit 1
+fi
 
 if [[ "${DSH_RESTART_DETACHED:-}" != "1" ]]; then
   # --- launcher mode: re-exec self as a detached worker and return ---
@@ -188,7 +207,7 @@ serve_error_page_and_fail() {
   # Port probe WITHOUT -f: ANY http answer counts — a previous error page
   # instance, or an old DSH that survived the kill. Either way someone is
   # already answering on $PORT; do not fight over it (idempotency guard).
-  if curl -sS -o /dev/null -m 2 "http://127.0.0.1:$PORT/" 2>/dev/null; then
+  if curl --noproxy '*' -sS -o /dev/null -m 2 "http://127.0.0.1:$PORT/" 2>/dev/null; then
     echo "note: port $PORT already answers, not starting the error page server"
     echo "error: $reason" >&2
     exit 1
@@ -234,7 +253,7 @@ EOF
   echo "serving failure report at http://127.0.0.1:$PORT/ (log: $err_log)"
   nohup setsid "$node_bin" "$err_server" --config "$cfg" >>"$err_log" 2>&1 < /dev/null &
   sleep 1
-  if curl -sS -o /dev/null -m 2 "http://127.0.0.1:$PORT/" 2>/dev/null; then
+  if curl --noproxy '*' -sS -o /dev/null -m 2 "http://127.0.0.1:$PORT/" 2>/dev/null; then
     echo "error page is live at http://127.0.0.1:$PORT/ (refresh the old DSH tab to see it)"
   else
     echo "warning: error page did not come up, see $err_log" >&2
@@ -243,119 +262,31 @@ EOF
   exit 1
 }
 
+# The plugin already detached its helper. Keep the original argv as JSON
+# through both Bash invocations and hand it directly to the original Node.
+if [[ -n "$TARGET_PLAN" ]]; then
+  exec "$TARGET_NODE" "$WORKER" --target-plan "$PROFILE_HOME" "$TARGET_PLAN"
+fi
+
 if [[ ! -d "$PROFILE_DIR" ]]; then
   echo "error: profile directory not found: $PROFILE_DIR" >&2
   exit 1
 fi
 
-echo "=== dsh-restart worker $(date '+%F %T') ==="
-echo "mode: $MODE  profile: $PROFILE_HOME  port: $PORT"
-
-# --- systemd delegation -----------------------------------------------------
-# When the target is the unit's own instance (prod mode, default port, default
-# home ~/.dsh — the unit sets no DSH_HOME) and dsh.service is active, delegate
-# the restart to systemctl. This prevents port conflicts between script
-# kill/nohup and systemd auto-heal. A custom --profile-home or --port names an
-# instance the unit does not own, so delegating would restart the wrong one.
-if [[ "$MODE" == "prod" && -z "${PORT_ARG:-}" && "$PROFILE_HOME" == "$HOME/.dsh" ]] && systemctl --user is-active --quiet dsh.service 2>/dev/null; then
-  echo "detected active systemd service: dsh.service; delegating restart to systemctl..."
-  if systemctl --user restart dsh.service; then
-    # MainPID reads 0 until systemd has spawned the replacement, and `kill -0 0`
-    # succeeds (it addresses the process group), so an unparsed 0 must never
-    # reach the liveness check below — it would report a dead service as alive.
-    NEW_PID=""
-    for _ in $(seq 1 40); do
-      candidate="$(systemctl --user show --property MainPID --value dsh.service 2>/dev/null || true)"
-      if [[ "$candidate" =~ ^[1-9][0-9]*$ ]]; then
-        NEW_PID="$candidate"
-        break
-      fi
-      sleep 0.25
-    done
-    echo "systemctl restart command issued, new pid: ${NEW_PID:-unknown}"
-    if [[ -n "$NEW_PID" ]]; then
-      echo "$NEW_PID" > "$PROFILE_HOME/dsh-restart.pid"
-    else
-      echo "warning: dsh.service reported no main pid; relying on the readiness probe" >&2
-    fi
-    WAIT_FOR_READINESS_ONLY=1
-  else
-    echo "warning: systemctl --user restart dsh.service failed, falling back to manual process kill"
-  fi
+# Legacy manual invocation. Never signal the output of pgrep directly.
+mapfile -t candidates < <(pgrep -f '[n]ode .*/dsh(/lib/bin.js)?( --profile[ =]web| web)( |$)' || true)
+if (( ${#candidates[@]} )); then
+  status=0
+  "${NODE_BIN:-node}" "$WORKER" --manual "$PROFILE_HOME" "$PORT" "${candidates[@]}" || status=$?
+  if [[ "$status" != 3 ]]; then exit "$status"; fi
 fi
 
-if [[ "${WAIT_FOR_READINESS_ONLY:-0}" != "1" ]]; then
-
-# Find the currently running DSH web process bound to the target profile.
-# The pattern alone cannot tell instances apart: the production spelling
-# `dsh --profile web` and the dev spelling `dsh web --port 18888` both match it
-# (19888 included), so the DSH_HOME of each candidate decides.
-find_dsh_pids() {
-  local pid cmdline process_home
-  for pid in $(pgrep -f '[n]ode .*/dsh( --profile web| web)( |$)' || true); do
-    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
-    process_home="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^DSH_HOME=//p' | tail -1 || true)"
-    # No DSH_HOME in the environment means the process took its own default,
-    # which is only this profile when the profile is the default one.
-    process_home="${process_home:-$HOME/.dsh}"
-    process_home="${process_home%/}"
-    if [[ "$process_home" != "$PROFILE_HOME" ]]; then
-      echo "note: leaving pid $pid alone (DSH_HOME=$process_home)" >&2
-      continue
-    fi
-    echo "$pid"
-  done
-}
-PIDS="$(find_dsh_pids | paste -sd ' ' -)"
-
-# Carry the running process's working directory across the restart. The
-# systemd unit pins WorkingDirectory; a manual relaunch from $HOME silently
-# moved every new Session's default workspace there. Reading /proc keeps the
-# relaunch faithful to whatever actually launched the process being replaced.
-OLD_CWD=""
-for pid in $PIDS; do
-  candidate="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
-  if [[ -n "$candidate" && -d "$candidate" ]]; then
-    OLD_CWD="$candidate"
-    break
-  fi
-done
-
-if [[ -n "$PIDS" ]]; then
-  echo "stopping DSH: $PIDS"
-  kill $PIDS 2>/dev/null || true
-  # Wait for the old process(es) to exit and release the port. SIGTERM gets
-  # 10s; a process that outlives it is holding the port, and starting the
-  # replacement anyway would only make the new one die on EADDRINUSE.
-  for _ in $(seq 1 50); do
-    ALIVE=""
-    for pid in $PIDS; do
-      if kill -0 "$pid" 2>/dev/null; then ALIVE="$ALIVE $pid"; fi
-    done
-    if [[ -z "$ALIVE" ]]; then break; fi
-    sleep 0.2
-  done
-  if [[ -n "${ALIVE:-}" ]]; then
-    echo "warning: still alive after SIGTERM:$ALIVE; sending SIGKILL" >&2
-    # Word-split is intended: ALIVE is a space-separated pid list.
-    kill -KILL $ALIVE 2>/dev/null || true
-    for _ in $(seq 1 25); do
-      STILL=""
-      for pid in $ALIVE; do
-        if kill -0 "$pid" 2>/dev/null; then STILL="$STILL $pid"; fi
-      done
-      if [[ -z "$STILL" ]]; then break; fi
-      sleep 0.2
-    done
-    if [[ -n "${STILL:-}" ]]; then
-      serve_error_page_and_fail "旧 DSH 进程未被杀死，端口无法释放 (old DSH process survived SIGKILL:$STILL)"
-    fi
-  fi
-  sleep 1
-else
-  echo "no existing DSH process found, starting fresh"
+if curl --noproxy '*' -sS -o /dev/null -m 2 "http://127.0.0.1:$PORT/" 2>/dev/null; then
+  echo "error: port $PORT already answers without a verified DSH owner" >&2
+  exit 1
 fi
 
+echo "no matching Web host found, starting fresh"
 # Make Node's built-in fetch honor HTTP(S)_PROXY/NO_PROXY. This is required
 # for providers such as Google Gemini that are only reachable through the
 # local proxy (e.g. 127.0.0.1:10808). Node's fetch does not read proxy env
@@ -375,7 +306,7 @@ fi
 echo "starting DSH ($MODE)  NODE_USE_ENV_PROXY=$NODE_USE_ENV_PROXY  NODE_OPTIONS=$NODE_OPTIONS"
 DSH_EXEC="${DSH_BIN:-$(which dsh 2>/dev/null || echo "$HOME/node/bin/dsh")}"
 if [[ "$MODE" == "dev" ]]; then
-  cd "${DSH_WORKSPACE:-${OLD_CWD:-$PWD}}"
+  cd "${DSH_WORKSPACE:-$PWD}"
   # -u DSH_RESTART_DETACHED/-u DSH_SHELL/-u DSH_RESTART_ALLOWED: never leak
   # the launcher's markers into the DSH environment. A worker carries
   # DSH_RESTART_DETACHED=1; if the started DSH inherits it, the NEXT
@@ -389,7 +320,7 @@ else
   # --no-open: the tab that requested the restart reconnects on its own; without
   # it every restart opened a second tab with a fresh launch token. The systemd
   # unit already passes it — only this hand-launched path was missing it.
-  cd "${DSH_WORKSPACE:-${OLD_CWD:-$HOME}}"
+  cd "${DSH_WORKSPACE:-$HOME}"
   DSH_HOME="$PROFILE_HOME" \
   nohup setsid env -u DSH_RESTART_DETACHED -u DSH_SHELL -u DSH_RESTART_ALLOWED "$DSH_EXEC" --profile web --no-open "${EXTRA_ARGS[@]}" >>"$PROFILE_HOME/dsh-web.out.log" 2>&1 < /dev/null &
 fi
@@ -398,23 +329,13 @@ NEW_PID=$!
 echo "launched pid: $NEW_PID"
 echo "$NEW_PID" > "$PROFILE_HOME/dsh-restart.pid"
 
-fi # end if [[ "${WAIT_FOR_READINESS_ONLY:-0}" != "1" ]]
-
-# Wait until the web server responds.
-# Check NEW_PID liveness FIRST: if it died during startup (e.g. the port is
-# still held by an old process we failed to kill), the port probe below would
-# pass against that stale process and report a false "DSH is up".
+# A fresh manual start still needs a live process and a healthy listener.
 for _ in $(seq 1 60); do
-  # Only a real pid can be probed. An empty NEW_PID means the systemd branch
-  # never learned it; the readiness probe below is then the sole verdict.
-  if [[ -n "$NEW_PID" ]] && ! kill -0 "$NEW_PID" 2>/dev/null; then
+  if ! kill -0 "$NEW_PID" 2>/dev/null; then
     serve_error_page_and_fail "新进程启动即退出 (new DSH process exited during startup)"
   fi
-  # Readiness probe WITHOUT -f, same as the two probes above: DSH answers 401
-  # on / until the browser presents a launch token, and -f scores that as a
-  # failure — the full 30s wait would then expire against a healthy server and
-  # the success path below (which clears restart-failed.json) would never run.
-  if curl -sS -o /dev/null -m 2 "http://127.0.0.1:$PORT/" 2>/dev/null; then
+  status="$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' -m 2 "http://127.0.0.1:$PORT/" 2>/dev/null || true)"
+  if [[ "$status" == 401 || "$status" == 2[0-9][0-9] ]]; then
     echo "DSH is up at http://127.0.0.1:$PORT/"
     # Restart succeeded: clear the failure marker so the plugin does not
     # report a stale failure on this boot.

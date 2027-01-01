@@ -6,7 +6,7 @@ import { runInNewContext } from "node:vm";
 const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-function fixture({ outcome, rejection, failure, status = 200 } = {}) {
+function fixture({ outcome, rejection, failure, baseURI, status = 200 } = {}) {
   const notices = [];
   const calls = [];
   const listeners = new Set();
@@ -16,16 +16,23 @@ function fixture({ outcome, rejection, failure, status = 200 } = {}) {
   let registration;
   const sandbox = {
     window: { __ModuleLoader__: { load: (spec) => { registration = spec; } } },
-    AbortController,
+    AbortController, URL, document: { baseURI },
     setInterval: (fn) => { intervals.add(fn); return fn; },
     clearInterval: (fn) => intervals.delete(fn),
     fetch: async (_url, init) => {
-      request = init;
+      request = { ...init, url: String(_url) };
       return { ok: status === 200, status, json: async () => ({ failure }) };
     },
   };
   runInNewContext(source, sandbox);
+  const decorations = new Map();
   const commandUi = {
+    candidates: async () => [{ name: "restart" }],
+    directory: Object.create({ resolve(_id, name) { return { name }; } }),
+    decorate(spec) {
+      decorations.set(spec.name, spec);
+      return () => decorations.delete(spec.name);
+    },
     noticeFor: (...args) => notices.push(args),
     consumeVia() {},
     dispatch: () => "original",
@@ -37,6 +44,7 @@ function fixture({ outcome, rejection, failure, status = 200 } = {}) {
       return { kind: "success" };
     },
   };
+  const originals = Object.getOwnPropertyDescriptors(commandUi);
   const scope = {
     commandUi,
     effect: (fn) => disposers.push(fn()),
@@ -52,7 +60,7 @@ function fixture({ outcome, rejection, failure, status = 200 } = {}) {
     locale: { bind: () => (key) => ({ fail: "Failed to schedule restart", logs: "Logs" })[key] || key },
   });
   return {
-    commandUi, notices, calls, listeners, intervals,
+    commandUi, notices, calls, listeners, intervals, originals, decorations,
     get request() { return request; },
     dispose: () => disposers.forEach((fn) => fn()),
   };
@@ -74,11 +82,11 @@ test("typed command shows the host error and does not retry the alias", async ()
   }
 });
 
-test("menu dispatch uses the same error path without an unhandled rejection", async () => {
+test("menu action uses the same error path without an unhandled rejection", async () => {
   const f = fixture({ rejection: new Error("RPC disconnected") });
   try {
-    const result = f.commandUi.dispatch({ candidate: { name: "restart" }, session: { sessionId: "chat-b" }, span: {} });
-    assert.equal(result, "handled");
+    assert.equal(f.commandUi.dispatch(), "original");
+    f.decorations.get("restart").ui.run({ sessionId: "chat-b" });
     await flush();
     assert.equal(f.calls.length, 1);
     assert.equal(f.notices[0][0], "chat-b");
@@ -135,4 +143,26 @@ test("unavailable endpoints stop polling without inventing a restart failure", a
   assert.equal(f.notices.length, 0);
   assert.equal(f.intervals.size, 1);
   f.dispose();
+});
+
+test("status polling respects the Web base path and falls back at the root", () => {
+  for (const [baseURI, url] of [
+    [undefined, "/api/dsh-restart/status"],
+    ["https://app.example/ui/", "https://app.example/ui/api/dsh-restart/status"],
+  ]) {
+    const f = fixture({ baseURI });
+    assert.equal(f.request.url, url);
+    f.dispose();
+  }
+});
+
+test("unload restores exact own and inherited methods and releases both decorations", () => {
+  const f = fixture();
+  assert.deepEqual([...f.decorations.keys()], ["restart", "dsh-restart"]);
+  assert.notEqual(f.commandUi.execute, f.originals.execute.value);
+  assert.ok(Object.hasOwn(f.commandUi.directory, "resolve"));
+  f.dispose();
+  assert.equal(f.decorations.size, 0);
+  assert.deepEqual(Object.getOwnPropertyDescriptors(f.commandUi), f.originals);
+  assert.deepEqual(Reflect.ownKeys(f.commandUi.directory), []);
 });

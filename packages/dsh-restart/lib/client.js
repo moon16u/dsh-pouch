@@ -5,7 +5,7 @@ window.__ModuleLoader__.load({
     var exports = module.exports;
     Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 
-    var primitives = require("@deepseek-ai/dsh-client-ui-primitives");
+    var primitives = require("@deepseek-ai/dsh-client-ui-primitives/client");
     var IconRefresh = primitives.IconRefreshOutlineRegular || primitives.IconRefreshOutline16;
 
     var inject = ["commandUi", "locale"];
@@ -49,7 +49,10 @@ window.__ModuleLoader__.load({
               if (stopped || busy) return;
               busy = true;
               try {
-                var response = await fetch("/api/dsh-restart/status", {
+                var url = typeof document !== "undefined" && document.baseURI
+                  ? new URL("api/dsh-restart/status", document.baseURI)
+                  : "/api/dsh-restart/status";
+                var response = await fetch(url, {
                   credentials: "same-origin",
                   cache: "no-store",
                   signal: controller.signal,
@@ -84,10 +87,29 @@ window.__ModuleLoader__.load({
           });
         }
 
-        if (typeof commandUi.candidates === "function" && !commandUi.__dsh_restart_candidates_wrapped__) {
-          commandUi.__dsh_restart_candidates_wrapped__ = true;
-          var origCandidates = commandUi.candidates.bind(commandUi);
-          commandUi.candidates = async function (session, req) {
+        // Preserve prototype methods as well as own descriptors across HMR.
+        // Keep the marker on the temporary function, never on the service.
+        function wrap(target, key, make) {
+          if (!target || typeof target[key] !== "function") return;
+          scope.effect(function () {
+            var previous = Object.getOwnPropertyDescriptor(target, key);
+            if (previous && previous.value && previous.value.__dsh_restart_wrapped__) return function () {};
+            var wrapper = make(target[key].bind(target));
+            wrapper.__dsh_restart_wrapped__ = true;
+            target[key] = wrapper;
+            return function () {
+              var current = Object.getOwnPropertyDescriptor(target, key);
+              if (!current || current.value !== wrapper) return;
+              if (previous) Object.defineProperty(target, key, previous);
+              else delete target[key];
+            };
+          });
+        }
+
+        // rc.2 CommandDecoration controls bare invocation only. It cannot
+        // style a host row or merge the two aliases in the candidate list.
+        wrap(commandUi, "candidates", function (origCandidates) {
+          return async function (session, req) {
             var rows = await origCandidates(session, req);
             var seen = false;
             var result = [];
@@ -109,39 +131,25 @@ window.__ModuleLoader__.load({
             }
             return result;
           };
-        }
+        });
 
-        if (typeof commandUi.dispatch === "function" && !commandUi.__dsh_restart_dispatch_wrapped__) {
-          commandUi.__dsh_restart_dispatch_wrapped__ = true;
-          var origDispatch = commandUi.dispatch.bind(commandUi);
-          commandUi.dispatch = function (pick) {
-            var name = pick.candidate.name;
-            if (name === "restart" || name === "dsh-restart") {
-              commandUi.consumeVia(pick.session.sessionId, {
-                via: "menu",
-                span: pick.span,
+        if (typeof commandUi.decorate === "function" && typeof commandUi.execute === "function") {
+          ["restart", "dsh-restart"].forEach(function (name) {
+            scope.effect(function () {
+              return commandUi.decorate({
+                name: name,
+                available: function () { return true; },
+                ui: {
+                  kind: "action",
+                  run: function (session) { void commandUi.execute(session, "/" + name); },
+                },
               });
-              try {
-                var actx = typeof commandUi.scopeFor === "function" ? commandUi.scopeFor(pick.session.sessionId) : null;
-                var conv = actx && typeof actx.get === "function" ? actx.get("conversation") : null;
-                if (conv && conv.input && typeof conv.input.for === "function") {
-                  var sh = conv.input.for(actx);
-                  if (sh && sh.notices && typeof sh.notices.set === "function") {
-                    sh.notices.set(null);
-                  }
-                }
-              } catch (_) {}
-              commandUi.execute(pick.session, "/restart");
-              return "handled";
-            }
-            return origDispatch(pick);
-          };
+            });
+          });
         }
 
-        if (typeof commandUi.execute === "function" && !commandUi.__dsh_restart_execute_wrapped__) {
-          commandUi.__dsh_restart_execute_wrapped__ = true;
-          var origExecute = commandUi.execute.bind(commandUi);
-          commandUi.execute = async function (session, line, attachments) {
+        wrap(commandUi, "execute", function (origExecute) {
+          return async function (session, line, attachments) {
             if (typeof line === "string") {
               var tok = line.split(/\s/)[0];
               if (tok === "/restart" || tok === "/dsh-restart") {
@@ -169,22 +177,17 @@ window.__ModuleLoader__.load({
             }
             return origExecute(session, line, attachments);
           };
-        }
+        });
 
-        if (commandUi.directory && typeof commandUi.directory.resolve === "function" && !commandUi.directory.__dsh_restart_resolve_wrapped__) {
-          commandUi.directory.__dsh_restart_resolve_wrapped__ = true;
-          var origResolve = commandUi.directory.resolve.bind(commandUi.directory);
-          commandUi.directory.resolve = function (sessionId, name) {
-            if (name === "restart" || name === t("label") || name === "重启") {
-              var resolved = origResolve(sessionId, "restart") || origResolve(sessionId, "dsh-restart");
-              if (resolved) return Object.assign({}, resolved, { input: undefined });
-            } else if (name === "dsh-restart") {
-              var resolved = origResolve(sessionId, "dsh-restart");
-              if (resolved) return Object.assign({}, resolved, { input: undefined });
+        // The official directory only supplies localized aliases for built-ins.
+        wrap(commandUi.directory, "resolve", function (origResolve) {
+          return function (sessionId, name) {
+            if (name === t("label") || name === "重启") {
+              return origResolve(sessionId, name) || origResolve(sessionId, "restart") || origResolve(sessionId, "dsh-restart");
             }
             return origResolve(sessionId, name);
           };
-        }
+        });
       });
     }
 

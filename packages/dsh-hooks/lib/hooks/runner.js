@@ -10,7 +10,7 @@ export function bounded(text, bytes) {
 }
 
 /** No shell interpolation of event data: JSON goes exclusively through stdin. */
-export async function runCommand(subprocess, entry, input, signal) {
+export async function runCommand(subprocess, entry, input, signal, inWorkspace) {
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(new Error("hook timeout")), entry.timeout * 1000);
   const combined = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
@@ -19,6 +19,8 @@ export async function runCommand(subprocess, entry, input, signal) {
     if (combined.aborted) throw combined.reason;
     const spec = await commandSpec(subprocess, entry, combined);
     combined.throwIfAborted();
+    // Shell resolution awaits the provider. A host or worktree switch can commit meanwhile.
+    if (inWorkspace && !inWorkspace()) return { status: "cancelled", error: "Hook workspace changed before spawn." };
     handle = subprocess.spawn({
       ...spec,
       cwd: entry.cwd,

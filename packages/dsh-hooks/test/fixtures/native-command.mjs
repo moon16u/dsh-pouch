@@ -10,19 +10,19 @@ if (mode === "heartbeat") {
   fs.writeFileSync("pids.json", JSON.stringify({ parent: process.pid, child: child.pid }));
   setInterval(() => {}, 1000);
 } else {
-  let stdin = "";
-  for await (const chunk of process.stdin) stdin += chunk;
-  const input = JSON.parse(stdin);
+  // Batch protocol. Read the descriptors directly because Node can misclassify
+  // inherited socket pairs as empty streams in restricted Linux environments.
+  const input = JSON.parse(fs.readFileSync(0, "utf8"));
   if (mode === "echo") {
-    process.stdout.write(JSON.stringify({ hookSpecificOutput: {
+    fs.writeFileSync(1, JSON.stringify({ hookSpecificOutput: {
       hookEventName: input.hook_event_name, additionalContext: input.prompt,
     } }));
   } else if (mode === "text") {
-    process.stdout.write("\u6708\u89c1 caf\u00e9 \ud83c\udf19");
+    fs.writeFileSync(1, "\u6708\u89c1 caf\u00e9 \ud83c\udf19");
   } else if (mode === "overflow") {
-    process.stdout.write("x".repeat(5000));
+    fs.writeFileSync(1, "x".repeat(5000));
   } else if (mode === "env") {
-    process.stdout.write(JSON.stringify({
+    fs.writeFileSync(1, JSON.stringify({
       secret: process.env.DSH_HOOK_TEST_SECRET ?? "unset",
       startup: process.env.BASH_ENV ?? "unset",
       options: process.env.NODE_OPTIONS ?? "unset",
@@ -33,9 +33,9 @@ if (mode === "heartbeat") {
     }));
   } else if (mode === "counter") {
     fs.appendFileSync("counter", "x");
-    process.stdout.write("context");
+    fs.writeFileSync(1, "context");
   } else if (mode === "exit") {
-    process.stderr.write("exit reason");
+    fs.writeFileSync(2, "exit reason");
     process.exitCode = Number(args[0]);
   } else {
     throw new Error(`Unknown fixture mode: ${mode}`);

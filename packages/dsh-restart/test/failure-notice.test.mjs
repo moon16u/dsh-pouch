@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, renameSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -75,7 +75,7 @@ test("notice text is empty while no failure marker exists", async () => {
     assert.equal(sections[0].text(), "");
   } finally {
     delete process.env.DSH_HOME;
-    rmSync(home, { recursive: true, force: true });
+    renameSync(home, `${home}.recovered`);
   }
 });
 
@@ -97,7 +97,7 @@ test("notice text surfaces a fresh failure marker", async () => {
     assert.match(text, /2 次/);
   } finally {
     delete process.env.DSH_HOME;
-    rmSync(home, { recursive: true, force: true });
+    renameSync(home, `${home}.recovered`);
   }
 });
 
@@ -113,6 +113,6 @@ test("notice text ignores markers older than seven days", async () => {
     assert.equal(sections[0].text(), "");
   } finally {
     delete process.env.DSH_HOME;
-    rmSync(home, { recursive: true, force: true });
+    renameSync(home, `${home}.recovered`);
   }
 });

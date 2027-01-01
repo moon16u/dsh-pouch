@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, cpSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { chmodSync, cpSync, mkdtempSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import childProcess, { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { join, dirname } from "node:path";
@@ -10,32 +11,42 @@ import { packedFixture } from "./package-fixture.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-function cleanFixture(dir) {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const path = join(dir, entry.name);
-    if (entry.isDirectory()) cleanFixture(path);
-    else unlinkSync(path);
-  }
-  rmdirSync(dir);
-}
-
 test("restart shell script ships next to the module and parses with bash", () => {
   const script = join(root, "scripts", "dsh-restart.sh");
   assert.equal(statSync(script).isFile(), true);
-  execFileSync("/bin/bash", ["-n", script]);
+  execFileSync("/bin/bash", ["-n", script], { stdio: "ignore" });
 });
 
 test("Git records the restart script's executable bit even when core.fileMode is false", () => {
   const entry = execFileSync("git", ["ls-files", "--stage", "--", "scripts/dsh-restart.sh"], {
-    cwd: root, encoding: "utf8",
+    cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
   });
   assert.match(entry, /^100755 /);
 });
 
+// Some sandboxes deny shutdown(2) on the unused stdin pipe of spawnSync.
+// The workspace guard still runs the real tar against the real archive.
+function verifyArchive(archive) {
+  try {
+    return verifyRestartPackage(archive);
+  } catch (error) {
+    if (error.code !== "EPERM" || error.status !== 0) throw error;
+  }
+  const run = childProcess.execFileSync;
+  try {
+    childProcess.execFileSync = (file, args, options) => run(file, args, { stdio: ["ignore", "pipe", "pipe"], ...options });
+    syncBuiltinESMExports();
+    return verifyRestartPackage(archive);
+  } finally {
+    childProcess.execFileSync = run;
+    syncBuiltinESMExports();
+  }
+}
+
 test("the actual npm tarball preserves mode 0755 for legacy callers", () => {
   const fixture = packedFixture();
   try {
-    assert.match(verifyRestartPackage(fixture.archive), /^-rwxr-xr-x /);
+    assert.match(verifyArchive(fixture.archive), /^-rwxr-xr-x /);
     assert.equal(statSync(join(fixture.pkg, "scripts", "dsh-restart.sh")).mode & 0o777, 0o755);
   } finally {
     fixture.cleanup();
@@ -45,7 +56,7 @@ test("the actual npm tarball preserves mode 0755 for legacy callers", () => {
 test("the publish guard rejects an actual npm tarball containing a 0644 script", () => {
   const fixture = packedFixture(0o644);
   try {
-    assert.throws(() => verifyRestartPackage(fixture.archive), /mode 0755/);
+    assert.throws(() => verifyArchive(fixture.archive), /mode 0755/);
   } finally {
     fixture.cleanup();
   }
@@ -65,7 +76,7 @@ test("commands and tool launch a readable 0644 script without an executable bit"
     const home = join(fixture, "instance home");
     mkdirSync(join(pkg, "lib"), { recursive: true });
     mkdirSync(join(pkg, "scripts"));
-    cpSync(join(root, "lib", "index.js"), join(pkg, "lib", "index.js"));
+    cpSync(join(root, "lib"), join(pkg, "lib"), { recursive: true });
     writeFileSync(join(pkg, "package.json"), '{"type":"module"}\n');
     symlinkSync(join(root, "node_modules"), join(pkg, "node_modules"), "dir");
 
@@ -79,6 +90,7 @@ test("commands and tool launch a readable 0644 script without an executable bit"
     let tool;
     const { apply } = await import(pathToFileURL(join(pkg, "lib", "index.js")).href);
     apply({
+      get: name => name === "webServer" ? { getOrigin: () => "https://[::1]:4343" } : undefined,
       commands: { register: (command) => commands.push(command) },
       tools: { register: (def) => { tool = def; } },
     });
@@ -91,7 +103,7 @@ test("commands and tool launch a readable 0644 script without an executable bit"
     ]) {
       const result = await invoke();
       assert.match(result.text, /scheduled in 3s/);
-      const helperPath = join(home, "dsh-restart-helper.sh");
+      const helperPath = join(home, `dsh-restart-helper-${process.pid}.sh`);
       const helper = readFileSync(helperPath, "utf8");
       assert.match(helper, /^sleep 3$/m);
       // Keep the generated exec line intact; remove only the grace-period wait.
@@ -99,9 +111,14 @@ test("commands and tool launch a readable 0644 script without an executable bit"
       execFileSync("/bin/bash", [helperPath], {
         env: { ...process.env, DSH_RESTART_ALLOWED: "1" },
         timeout: 5000,
-        stdio: "pipe",
+        stdio: ["ignore", "pipe", "pipe"],
       });
-      assert.equal(readFileSync(join(home, "received-args"), "utf8"), `--profile-home\n${home}\n`);
+      const args = readFileSync(join(home, "received-args"), "utf8").trimEnd().split("\n");
+      assert.deepEqual(args.slice(0, 4), ["--profile-home", home, "--target-plan", process.execPath]);
+      const plan = JSON.parse(args[4]);
+      assert.equal(plan.ownerPid, process.pid);
+      assert.equal(plan.origin, "https://[::1]:4343");
+      assert.deepEqual(plan.args, [...process.execArgv, ...process.argv.slice(1), "--no-open"]);
       unlinkSync(join(home, "received-args"));
       assert.equal(statSync(script).mode & 0o777, 0o644, "must not chmod installed files");
     }
@@ -110,6 +127,6 @@ test("commands and tool launch a readable 0644 script without an executable bit"
     else process.env.DSH_HOME = oldHome;
     if (oldDryRun === undefined) delete process.env.DSH_RESTART_DRY_RUN;
     else process.env.DSH_RESTART_DRY_RUN = oldDryRun;
-    cleanFixture(fixture);
+    renameSync(fixture, `${fixture}.recovered`);
   }
 });

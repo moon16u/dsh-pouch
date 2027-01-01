@@ -33,7 +33,7 @@ test("entry exposes command configuration only, without a second context produce
 test("mount delegates to official subprocess without registering legacy memory events", () => {
   const dependencies = [];
   plugin.apply({ inject: (deps) => dependencies.push(deps), on: () => assert.fail("no legacy listeners") }, {});
-  assert.deepEqual(dependencies, [["subprocess"]]);
+  assert.deepEqual(dependencies, [["subprocess", "workingDirectory"]]);
 });
 
 test("file-only master disable is retained", () => {

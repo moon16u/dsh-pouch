@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -23,7 +23,7 @@ async function fixture(t, script = 'echo "inert launcher failed" >&2\nexit 23\n'
   });
   mkdirSync(join(pkg, "lib"), { recursive: true });
   mkdirSync(join(pkg, "scripts"));
-  copyFileSync(join(root, "lib", "index.js"), join(pkg, "lib", "index.js"));
+  cpSync(join(root, "lib"), join(pkg, "lib"), { recursive: true });
   writeFileSync(join(pkg, "package.json"), '{"type":"module"}');
   // This package copy can never reach the production restart worker.
   if (script !== null) writeFileSync(join(pkg, "scripts", "dsh-restart.sh"), script, { mode: 0o644 });
@@ -41,6 +41,7 @@ async function fixture(t, script = 'echo "inert launcher failed" >&2\nexit 23\n'
   const { apply } = await import(pathToFileURL(join(pkg, "lib", "index.js")));
   apply({
     ...scope,
+    get: name => name === "webServer" ? { getOrigin: () => "http://127.0.0.1:4567" } : undefined,
     commands: { register: (spec) => commands.push(spec) },
     tools: { register: (spec) => { tool = spec; } },
     inject: (_names, fn) => fn(scope),
@@ -70,7 +71,7 @@ test("missing script returns a useful error through both commands and the tool",
   const result = await f.tool.execute({}, { agent: f.agent });
   assert.equal(result.ok, false);
   assert.match(result.text, /ENOENT/);
-  assert.equal(existsSync(join(f.home, "dsh-restart-helper.sh")), false);
+  assert.equal(existsSync(join(f.home, `dsh-restart-helper-${process.pid}.sh`)), false);
 });
 
 test("unwritable helper destination is returned instead of thrown", async (t) => {

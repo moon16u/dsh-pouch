@@ -3,7 +3,9 @@ import { runNativeRestart, validateNativePlan } from "../lib/native-worker.js";
 
 if (process.argv[2] === "--retry") {
   const failure = JSON.parse(readFileSync(process.argv[3], "utf8"));
-  await runNativeRestart(validateNativePlan(failure.nativePlan));
+  const plan = validateNativePlan(failure.nativePlan);
+  const ownsPort = plan.platform === "linux" ? (await import("../lib/linux-restart.js")).ownsPort : undefined;
+  await runNativeRestart(plan, { ownsPort });
 } else {
   let plan;
   let committed = false;

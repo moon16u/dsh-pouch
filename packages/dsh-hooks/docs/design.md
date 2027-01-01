@@ -1,11 +1,10 @@
 # Hooks 2.0: approval-only design and verification
 
-Date: 2026-10-20. Target: official DSH 0.2.1-rc.2 on WSL/POSIX.
-No DSH host patches or automatic command approvals are part of this design.
-This is the historical 2.0 design snapshot. For current Windows/macOS shell
-support and approval migration, see [platforms.md](platforms.md).
+These notes preserve the October 2026 design and its original verification
+results. For DSH 0.4.0-rc.2 see the [current event and approval contract](command-hooks.md)
+and [platform support](platforms.md).
 
-## Current approval flow (2026-10-21)
+## Approval flow (2026-10-21)
 
 The unapproved switch opens a single details block: four basic fields and
 collapsed Additional configuration. Clicking **Approve** below it approves and
@@ -53,11 +52,11 @@ The obsolete validation API is removed, not merely hidden from the page.
 The engine uses `ctx.subprocess` for execution; agent/tool/approval/compaction
 and subagent events for adaptation; `connection.fetch` for authenticated owner
 routes; `plugins.item`, `Modal`, `Button` and `Switch` for the approval UI.
-PreCompact veto, argument rewriting, Interrupt, Windows-native execution and
+PreCompact veto, argument rewriting, Interrupt and
 MCP/prompt/agent handlers remain unsupported. See command-hooks.md for exact
 input/output, event and failure semantics.
 
-## Verification
+## Historical verification
 
 - 72 offline tests pass, covering command config/engine/adapters/security and
   the replacement entry and approval UI. Tests for the removed memory feature
