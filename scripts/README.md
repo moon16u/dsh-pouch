@@ -62,7 +62,7 @@ The workflow reads the package directory and version out of the tag, checks that
 | Tag | Package |
 | :--- | :--- |
 | `vdsh-hooks@2.0.0` | first npm release, published before the workflow existed |
-| `vdsh-mcp-console@0.3.8` | |
+| `vdsh-mcp-console@0.3.8` | retired (superseded by official DSH connectors) |
 | `vdsh-restart@0.4.4` | |
 
 Versions published before this automation have no tag on the commit that introduced them; tags cover releases from here on.
