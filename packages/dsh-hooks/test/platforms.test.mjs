@@ -256,9 +256,11 @@ test("Windows atomic retries are bounded and POSIX or permanent failures never r
 test("Windows async replacement yields during bounded sharing retries without Atomics.wait", async (t) => {
   t.mock.method(Atomics, "wait", () => assert.fail("blocking retry"));
   let yielded = false, attempts = 0;
-  setImmediate(() => { yielded = true; });
   await replaceStateAsync("temp", "target", { platform: "win32", rename: async () => {
-    if (++attempts === 1) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    if (++attempts === 1) {
+      setTimeout(() => { yielded = true; }, 0);
+      throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    }
     assert.ok(yielded);
   } });
   assert.equal(attempts, 2);
