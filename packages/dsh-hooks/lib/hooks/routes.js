@@ -25,11 +25,26 @@ export function registerRoutes(ctx, engine) {
     const url = new URL(request.url);
     // DSH's HTTP bridge uses dsh.internal as Request.url's authority.
     // The authenticated carrier retains the actual Host and Origin headers.
-    const origin = new URL(request.headers.get("origin") ?? "about:blank");
+    const originHeader = request.headers.get("origin");
     const authority = request.headers.get("host") ?? url.host;
-    if (request.method !== "POST" || !["http:", "https:"].includes(origin.protocol) ||
-        origin.username || origin.password || /[\s@/?#\\]/.test(authority) ||
-        origin.host !== new URL(`${origin.protocol}//${authority}`).host ||
+    // DSH Desktop serves the UI from dsh-app://app and forwards its /api/*
+    // requests through the Electron main process, which strips Origin and
+    // Sec-Fetch-Site before attaching the owner credential. Accept that proxy
+    // shape (or the Desktop document origin) only for a loopback Host; the Host
+    // connection still authenticates the owner and applies its browser fence.
+    const loopback = /^(?:127\.0\.0\.1|\[::1\]|localhost)(?::\d+)?$/i.test(authority);
+    const desktop = originHeader === "dsh-app://app" ||
+      (originHeader === null && request.headers.get("sec-fetch-site") === null);
+    let sameOrigin = false;
+    if (desktop) sameOrigin = loopback;
+    else if (originHeader !== null) {
+      try {
+        const origin = new URL(originHeader);
+        sameOrigin = ["http:", "https:"].includes(origin.protocol) && !origin.username && !origin.password &&
+          origin.host === new URL(`${origin.protocol}//${authority}`).host;
+      } catch { sameOrigin = false; }
+    }
+    if (request.method !== "POST" || /[\s@/?#\\]/.test(authority) || !sameOrigin ||
         request.headers.get("sec-fetch-site") === "cross-site" ||
         request.headers.get("x-dsh-hook-ui") !== "1" ||
         request.headers.get("content-type")?.split(";")[0] !== "application/json") {

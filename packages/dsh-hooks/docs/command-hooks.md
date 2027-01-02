@@ -10,6 +10,12 @@ Cordis service `remote:desktopFiles` opens project and user files on the host.
 When available, `canOpen()` must confirm support before `open({ path })` runs.
 The web client resolves API requests under `document.baseURI`. Write requests
 retain same-origin checks, including HTTP(S) default-port normalization.
+The DSH Desktop shell serves the UI from `dsh-app://app` and forwards its API
+requests through the Electron main process, which strips `Origin` and
+`Sec-Fetch-Site`. Approval writes therefore also accept that origin-less proxy
+shape and the `dsh-app://app` document origin for a loopback Host; the DSH
+`/api` route still requires owner authentication and applies its own
+Host/Origin fence, and cross-site requests remain refused.
 
 `commandHooksEnabled` is a file-only emergency gate, true by default. False
 pauses every command without deleting approvals. `commandHooks` is the optional
