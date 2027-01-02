@@ -6,21 +6,32 @@ import { runInNewContext } from "node:vm";
 const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-function fixture({ outcome, rejection, failure, baseURI, status = 200 } = {}) {
+function fixture({ outcome, rejection, failure, baseURI, document = { baseURI }, status = 200, fetchStatus } = {}) {
   const notices = [];
   const calls = [];
   const listeners = new Set();
   const intervals = new Set();
+  const timeouts = new Map();
   const disposers = [];
+  let now = 0;
+  let requests = 0;
   let request;
   let registration;
   const sandbox = {
     window: { __ModuleLoader__: { load: (spec) => { registration = spec; } } },
-    AbortController, URL, document: { baseURI },
-    setInterval: (fn) => { intervals.add(fn); return fn; },
+    AbortController, URL, document, Date: { now: () => now },
+    setInterval: (fn, ms) => {
+      const timer = Object.assign(() => fn(), { ms });
+      intervals.add(timer);
+      return timer;
+    },
     clearInterval: (fn) => intervals.delete(fn),
+    setTimeout: (fn, ms) => { timeouts.set(fn, ms); return fn; },
+    clearTimeout: fn => timeouts.delete(fn),
     fetch: async (_url, init) => {
+      requests++;
       request = { ...init, url: String(_url) };
+      if (fetchStatus) return fetchStatus(init.signal);
       return { ok: status === 200, status, json: async () => ({ failure }) };
     },
   };
@@ -60,11 +71,110 @@ function fixture({ outcome, rejection, failure, baseURI, status = 200 } = {}) {
     locale: { bind: () => (key) => ({ fail: "Failed to schedule restart", logs: "Logs" })[key] || key },
   });
   return {
-    commandUi, notices, calls, listeners, intervals, originals, decorations,
+    commandUi, notices, calls, listeners, intervals, timeouts, originals, decorations,
+    get requests() { return requests; },
+    async tick(ms) {
+      assert.deepEqual([...intervals].map((timer) => timer.ms), [ms]);
+      now += ms;
+      await [...intervals][0]();
+    },
     get request() { return request; },
     dispose: () => disposers.forEach((fn) => fn()),
   };
 }
+
+test("polls immediately and every 30s when visible, resuming on visibilitychange", async (t) => {
+  const document = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  const remove = t.mock.method(document, "removeEventListener");
+  const f = fixture({ document });
+  await flush();
+  assert.equal(f.requests, 1);
+  await f.tick(30000);
+  assert.equal(f.requests, 2);
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await f.tick(30000);
+  assert.equal(f.requests, 2);
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(f.requests, 3);
+  f.dispose();
+  assert.equal(remove.mock.calls[0].arguments[0], "visibilitychange");
+  assert.equal(f.intervals.size, 0);
+  document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(f.requests, 3);
+});
+
+test("only restart commands start a single 15s burst, renewed by menu actions", async () => {
+  const f = fixture();
+  await flush();
+  const session = { sessionId: "chat-a" };
+  await f.commandUi.execute(session, "/restart-other");
+  await f.tick(30000);
+  await f.commandUi.execute(session, "/restart");
+  for (let i = 0; i < 14; i++) await f.tick(1000);
+  assert.equal(f.requests, 16);
+  f.decorations.get("dsh-restart").ui.run(session);
+  await flush();
+  for (let i = 0; i < 15; i++) await f.tick(1000);
+  await f.tick(30000);
+  assert.equal(f.requests, 32);
+  f.dispose();
+  assert.equal(f.intervals.size, 0);
+});
+
+test("a stalled request times out after 5s and coalesces burst ticks into one catch-up", async () => {
+  const f = fixture({
+    fetchStatus: signal => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason));
+    }),
+  });
+  const original = f.request.signal;
+  await f.commandUi.execute({ sessionId: "chat-a" }, "/restart");
+  for (let i = 0; i < 5; i++) await f.tick(1000);
+  assert.equal(f.requests, 1);
+  assert.deepEqual([...f.timeouts.values()], [5000]);
+  const [expire] = f.timeouts.keys();
+  expire();
+  await flush();
+  assert.equal(original.aborted, true);
+  assert.equal(f.requests, 2);
+  assert.equal(f.request.signal.aborted, false);
+  assert.deepEqual([...f.timeouts.values()], [5000]);
+  await f.tick(1000);
+  f.dispose();
+  await flush();
+  assert.equal(f.request.signal.aborted, true);
+  assert.equal(f.requests, 2);
+  assert.equal(f.timeouts.size, 0);
+});
+
+test("visibility changes queue one poll while busy and suppress it if hidden again", async () => {
+  const document = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  let finish;
+  const f = fixture({ document, fetchStatus: () => new Promise(resolve => { finish = resolve; }) });
+  document.dispatchEvent(new Event("visibilitychange"));
+  document.dispatchEvent(new Event("visibilitychange"));
+  finish({ status: 503, ok: false });
+  await flush();
+  assert.equal(f.requests, 2);
+  document.dispatchEvent(new Event("visibilitychange"));
+  document.visibilityState = "hidden";
+  finish({ status: 503, ok: false });
+  await flush();
+  assert.equal(f.requests, 2);
+  assert.equal(f.timeouts.size, 0);
+  f.dispose();
+});
+
+test("a hidden tab skips startup and lets the burst expire without fetching", async () => {
+  const f = fixture({ document: { visibilityState: "hidden" } });
+  await f.commandUi.execute({ sessionId: "chat-a" }, "/dsh-restart");
+  for (let i = 0; i < 15; i++) await f.tick(1000);
+  await f.tick(30000);
+  assert.equal(f.requests, 0);
+  f.dispose();
+});
 
 test("typed command shows the host error and does not retry the alias", async () => {
   const f = fixture({ outcome: { kind: "error", text: "EACCES: helper log" } });
@@ -134,6 +244,7 @@ test("unavailable endpoints stop polling without inventing a restart failure", a
   for (const status of [401, 404]) {
     const f = fixture({ status });
     await flush();
+    await f.commandUi.execute({ sessionId: "chat-a" }, "/restart");
     assert.equal(f.intervals.size, 0);
     assert.equal(f.notices.length, 0);
     f.dispose();

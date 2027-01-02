@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fchmodSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { join } from "node:path";
@@ -50,6 +50,32 @@ export function validateNativePlan(plan) {
   return plan;
 }
 
+// The worker inherits the caller's umask for the replacement host. Restrict
+// restart files explicitly, including files left behind by earlier versions.
+function openPrivate(path, flags) {
+  const fd = openSync(path, flags, 0o600);
+  try {
+    if (process.platform !== "win32") fchmodSync(fd, 0o600);
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function writePrivate(path, content) {
+  const fd = openPrivate(path, "w");
+  try {
+    writeFileSync(fd, content);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function writeRestartPid(home, pid) {
+  writePrivate(join(home, "dsh-restart.pid"), String(pid));
+}
+
 function persistFailure(plan, reason, previousPid) {
   const path = join(plan.home, "restart-failed.json");
   let old = {};
@@ -70,8 +96,8 @@ function persistFailure(plan, reason, previousPid) {
     retryCount: old.retryCount || 0,
     lastRetryAt: old.lastRetryAt || "",
   };
-  mkdirSync(plan.home, { recursive: true });
-  writeFileSync(path, JSON.stringify(failure), { mode: 0o600 });
+  mkdirSync(plan.home, { recursive: true, mode: 0o700 });
+  writePrivate(path, JSON.stringify(failure));
   return path;
 }
 
@@ -90,7 +116,7 @@ export async function runNativeRestart(plan, internals = {}) {
     for (let n = 0; n < 40 && alive(plan.ownerPid); n++) await pause(250);
     if (alive(plan.ownerPid)) throw new Error("The original DSH host did not exit within 10 seconds; no replacement was started.");
     if (await responds(plan.origin)) throw new Error("The Web port is already occupied; no competing DSH instance was started.");
-    const fd = openSync(join(plan.home, "dsh-web.out.log"), "a", 0o600);
+    const fd = openPrivate(join(plan.home, "dsh-web.out.log"), "a");
     let child;
     try {
       child = spawnChild(plan.executable, plan.args, {
@@ -110,7 +136,7 @@ export async function runNativeRestart(plan, internals = {}) {
     });
     previousPid = child.pid;
     child.unref();
-    writeFileSync(join(plan.home, "dsh-restart.pid"), String(child.pid));
+    writeRestartPid(plan.home, child.pid);
     await waitForWeb(plan, child.pid, { ...internals, alive: (pid) => {
       if (spawnError) throw spawnError;
       return !ended && alive(pid);
@@ -122,7 +148,7 @@ export async function runNativeRestart(plan, internals = {}) {
     // An existing host/foreign listener must never be displaced by an error page.
     const origin = new URL(plan.origin);
     if (internals.errorPage !== false && origin.protocol === "http:" && origin.hostname === "127.0.0.1" && !alive(previousPid) && !await responds(plan.origin)) {
-      const fd = openSync(join(plan.home, "dsh-restart-error-server.log"), "a", 0o600);
+      const fd = openPrivate(join(plan.home, "dsh-restart-error-server.log"), "a");
       try {
         const child = spawnChild(plan.executable, [ERROR_SERVER, "--config", marker], {
           env, detached: true, windowsHide: true, stdio: ["ignore", fd, fd],

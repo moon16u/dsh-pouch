@@ -39,15 +39,40 @@ window.__ModuleLoader__.load({
 
         // Poll only for detached failures; a broken connection during a normal
         // restart is not itself a failure. The host identifies the owning chat.
+        var startBurst;
         if (typeof fetch === "function" && typeof scope.effect === "function") {
           scope.effect(function () {
             var stopped = false;
             var busy = false;
+            var queued = false;
             var seen = null;
-            var controller = new AbortController();
+            var controller;
+            var timeout;
+            var burstUntil = 0;
+            var timer = setInterval(poll, 30000);
+            startBurst = function () {
+              if (stopped) return;
+              burstUntil = Date.now() + 15000;
+              clearInterval(timer);
+              timer = setInterval(poll, 1000);
+            };
             async function poll() {
-              if (stopped || busy) return;
+              if (stopped) return;
+              if (burstUntil && Date.now() >= burstUntil) {
+                burstUntil = 0;
+                clearInterval(timer);
+                timer = setInterval(poll, 30000);
+              }
+              if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+              if (busy) {
+                queued = true;
+                return;
+              }
               busy = true;
+              controller = new AbortController();
+              if (typeof setTimeout === "function") {
+                timeout = setTimeout(controller.abort.bind(controller), 5000);
+              }
               try {
                 var url = typeof document !== "undefined" && document.baseURI
                   ? new URL("api/dsh-restart/status", document.baseURI)
@@ -74,15 +99,23 @@ window.__ModuleLoader__.load({
               } catch (_) {
                 // Reconnects are expected while DSH restarts.
               } finally {
+                if (typeof clearTimeout === "function") clearTimeout(timeout);
                 busy = false;
+                if (queued && !stopped) {
+                  queued = false;
+                  poll();
+                }
               }
             }
-            var timer = setInterval(poll, 1000);
+            var listen = typeof document !== "undefined" && typeof document.addEventListener === "function";
+            if (listen) document.addEventListener("visibilitychange", poll);
             poll();
             return function () {
               stopped = true;
               clearInterval(timer);
-              controller.abort();
+              if (listen) document.removeEventListener?.("visibilitychange", poll);
+              if (typeof clearTimeout === "function") clearTimeout(timeout);
+              if (controller) controller.abort();
             };
           });
         }
@@ -153,6 +186,7 @@ window.__ModuleLoader__.load({
             if (typeof line === "string") {
               var tok = line.split(/\s/)[0];
               if (tok === "/restart" || tok === "/dsh-restart") {
+                if (startBurst) startBurst();
                 var outcome;
                 // The RPC envelope can be ok while the command result is an
                 // error. Use the host command lifecycle, not obsolete session.command.

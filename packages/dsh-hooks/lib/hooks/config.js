@@ -41,20 +41,31 @@ export function validateMatcher(pattern = "*") {
   return pattern || "*";
 }
 export function matches(pattern, input) {
-  const text = String(input ?? "").slice(0, 512);
-  return pattern.split("|").some((part) => {
-    let row = Array(text.length + 1).fill(false);
-    row[0] = true;
-    for (const token of part) {
-      const next = Array(text.length + 1).fill(false);
-      next[0] = token === "*" && row[0];
-      for (let j = 1; j <= text.length; j++) {
-        next[j] = token === "*" ? row[j] || next[j - 1] : row[j - 1] && (token === "?" || token === text[j - 1]);
-      }
-      row = next;
+  const text = String(input ?? "");
+  const length = Math.min(text.length, 512);
+  let cursor = 0;
+  while (true) {
+    const separator = pattern.indexOf("|", cursor);
+    const end = separator < 0 ? pattern.length : separator;
+    let pos = 0, star = -1, retry = 0;
+    while (pos < length) {
+      if (cursor < end && pattern[cursor] === "*") {
+        star = cursor++;
+        retry = pos;
+      } else if (cursor < end && (pattern[cursor] === "?" || pattern.codePointAt(cursor) === text.charCodeAt(pos))) {
+        cursor++;
+        pos++;
+      } else if (star >= 0) {
+        // Let the most recent star consume one more character and retry its suffix.
+        cursor = star + 1;
+        pos = ++retry;
+      } else break;
     }
-    return row[text.length];
-  });
+    while (cursor < end && pattern[cursor] === "*") cursor++;
+    if (pos === length && cursor === end) return true;
+    if (separator < 0) return false;
+    cursor = separator + 1;
+  }
 }
 
 export function parseConfig(text) {
@@ -124,40 +135,91 @@ export function parseConfig(text) {
   return entries;
 }
 
-function fileText(path) {
-  if (!existsSync(path)) return null;
-  const stat = lstatSync(path);
-  if (!stat.isFile() || stat.size > CONFIG_LIMIT) throw new Error("hook source must be a regular file of at most 256 KiB");
-  return readFileSync(path, "utf8");
+const roots = new Map();
+const configs = new Map();
+function remember(cache, key, value) {
+  cache.set(key, value);
+  if (cache.size > 64) cache.delete(cache.keys().next().value);
+  return value;
 }
-export function projectRoot(cwd) {
-  let path = realpathSync(cwd);
-  const start = path;
+
+function rootFor(start) {
+  // A nested repository can appear, or the previous boundary can disappear.
+  const cached = roots.get(start);
+  if (cached && cached.markers.every((marker) => !existsSync(marker)) &&
+      (!cached.git || existsSync(cached.git))) return cached.root;
+  const markers = [];
+  let path = start;
   while (true) {
-    if (existsSync(join(path, ".git"))) return path;
+    const git = join(path, ".git");
+    if (existsSync(git)) return remember(roots, start, { markers, git, root: path }).root;
+    markers.push(git);
     const parent = dirname(path);
-    if (parent === path) return start;
+    // A non-Git workspace is confined to cwd, not every ancestor of HOME.
+    if (parent === path) return remember(roots, start, { markers, root: start }).root;
     path = parent;
   }
-  // A non-Git workspace is confined to cwd, not every ancestor of HOME.
+}
+export function projectRoot(cwd) {
+  return rootFor(realpathSync(cwd));
+}
+
+function sameFile(previous, current) {
+  if (!previous || !current) return previous === current;
+  // Nanoseconds retain edits that would round to the same mtimeMs/ctimeMs.
+  return previous.dev === current.dev && previous.ino === current.ino && previous.size === current.size &&
+    previous.mtimeNs === current.mtimeNs && previous.ctimeNs === current.ctimeNs;
+}
+
+function sourceConfig(source) {
+  const cached = configs.get(source.id);
+  let stat;
+  if (source.path) {
+    stat = lstatSync(source.path, { bigint: true, throwIfNoEntry: false });
+    if (stat && (!stat.isFile() || stat.size > CONFIG_LIMIT)) {
+      throw new Error("hook source must be a regular file of at most 256 KiB");
+    }
+    source.present = !!stat;
+    if (cached?.path === source.path && sameFile(cached.stat, stat)) return cached;
+  } else {
+    source.present = source.text !== null;
+    if (cached && cached.path === null && cached.text === source.text) return cached;
+  }
+  let text = source.text;
+  if (source.path) text = stat ? readFileSync(source.path, "utf8") : null;
+  const config = { path: source.path, stat, text: source.text };
+  try { config.definitions = text === null ? [] : parseConfig(text); }
+  catch (error) {
+    // Keep the cache bounded even when a profile supplies an oversized document.
+    if (typeof text !== "string" || text.length > CONFIG_LIMIT) throw error;
+    config.error = String(error.message);
+  }
+  return remember(configs, source.id, config);
 }
 export function discover({ cwd, home, profile = "web", profileConfig = "" }) {
   const canonical = realpathSync(cwd);
   if (!statSync(canonical).isDirectory()) throw new Error("cwd must be a directory");
+  const user = join(home, "hooks.json");
+  const project = join(rootFor(canonical), ".dsh", "hooks.json");
   const sources = [
     { id: `profile:${profile}`, label: "profile", path: null, text: profileConfig },
-    { id: join(home, "hooks.json"), label: "user", path: join(home, "hooks.json") },
-    { id: join(projectRoot(canonical), ".dsh", "hooks.json"), label: "project", path: join(projectRoot(canonical), ".dsh", "hooks.json") },
+    { id: user, label: "user", path: user },
+    { id: project, label: "project", path: project },
   ];
   const entries = [];
   for (const source of sources) {
     try {
-      const text = source.path ? fileText(source.path) : source.text;
-      source.present = text !== null;
-      source.entries = parseConfig(text ?? '{"hooks":{}}').map((definition) => {
-        const key = hash(JSON.stringify([canonical, source.id, definition.id]));
-        return { ...definition, key, cwd: canonical, source: source.id, sourceLabel: source.label };
-      });
+      const config = sourceConfig(source);
+      if (config.error) throw new Error(config.error);
+      if (config.cwd !== canonical) {
+        config.keys = config.definitions.map(({ id }) => hash(JSON.stringify([canonical, source.id, id])));
+        config.cwd = canonical;
+      }
+      // UI annotations and caller mutations must never reach the cached definitions.
+      source.entries = config.definitions.map((definition, index) => ({
+        ...definition, env: { ...definition.env }, watchFiles: [...definition.watchFiles],
+        key: config.keys[index], cwd: canonical, source: source.id, sourceLabel: source.label,
+      }));
       entries.push(...source.entries);
     } catch (error) {
       source.error = String(error.message);

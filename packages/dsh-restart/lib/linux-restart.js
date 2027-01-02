@@ -1,15 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, readFileSync, readdirSync, readlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, readFileSync, readdirSync, readlinkSync } from "node:fs";
 import { endianness } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { currentDshHome } from "./launch-plan.js";
-import { runNativeRestart, validateNativePlan, waitForWeb } from "./native-worker.js";
+import { runNativeRestart, validateNativePlan, waitForWeb, writeRestartPid } from "./native-worker.js";
 
-export function processStart(pid) {
+export function processStart(pid, stat = readFileSync(`/proc/${pid}/stat`, "utf8")) {
   // Field 22 follows the parenthesized comm, which itself may contain ')' or spaces.
-  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
   const start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
   if (!/^\d+$/.test(start)) throw new Error("Cannot verify Linux process start time.");
   return start;
@@ -104,7 +103,7 @@ export async function restartLinux(plan, {
   for (let n = 0; n < 40; n++) {
     const pid = mainPid(control);
     if (Number.isSafeInteger(pid) && pid > 1 && pid !== plan.ownerPid) {
-      writeFileSync(join(plan.home, "dsh-restart.pid"), String(pid));
+      writeRestartPid(plan.home, pid);
       await ready(plan, pid, { ownsPort: listener });
       return true;
     }

@@ -7,6 +7,27 @@ export const POWERSHELL_ENCODING =
   "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); ";
 
 const missing = (error) => error?.name === "SubprocessExecutableNotFoundError";
+const providers = new WeakMap();
+
+function shellFor(entry, platform) {
+  if (entry.shell === "auto") return platform === "windows" ? "pwsh" : "bash";
+  if (entry.shell !== "bash" && entry.shell !== "pwsh") throw new Error("Unsupported command shell");
+  return entry.shell;
+}
+
+function overridesLookup(env, platform) {
+  return Object.keys(env).some((key) => {
+    const name = key.toUpperCase();
+    return name === "PATH" || (platform === "windows" && name === "PATHEXT");
+  });
+}
+
+export function evictCachedShell(subprocess, entry, executable) {
+  const cache = providers.get(subprocess);
+  if (!cache || overridesLookup(entry.env, cache.platform)) return;
+  const shell = shellFor(entry, cache.platform);
+  if (cache[shell] === executable) delete cache[shell];
+}
 
 async function powershell(subprocess, platform, env, signal) {
   const candidates = platform === "windows" ? [
@@ -29,20 +50,32 @@ async function powershell(subprocess, platform, env, signal) {
 
 /** Select arguments in the provider's execution world, not the browser's OS. */
 export async function commandSpec(subprocess, entry, signal) {
-  const { platform } = await subprocess.terminalEnvironment(signal);
   signal.throwIfAborted();
-  if (!["posix", "windows"].includes(platform)) throw new Error("Unsupported subprocess execution platform");
-  const shell = entry.shell === "auto" ? platform === "windows" ? "pwsh" : "bash" : entry.shell;
+  let cache = providers.get(subprocess);
+  if (!cache) {
+    const { platform } = await subprocess.terminalEnvironment(signal);
+    signal.throwIfAborted();
+    if (platform !== "posix" && platform !== "windows") throw new Error("Unsupported subprocess execution platform");
+    cache = providers.get(subprocess) ?? { platform };
+    providers.set(subprocess, cache);
+  }
+  const { platform } = cache;
+  const shell = shellFor(entry, platform);
   const env = { BASH_ENV: undefined, ENV: undefined, NODE_OPTIONS: undefined };
   for (const [key, value] of Object.entries(entry.env)) env[platform === "windows" ? key.toUpperCase() : key] = value;
   Object.assign(env, { DSH_HOOK_ACTIVE: "1", DSH_HOOK_EVENT: entry.event });
-  const lookupEnv = Object.fromEntries(Object.entries(env).filter(([, value]) => value !== undefined));
+  const cacheable = !overridesLookup(entry.env, platform);
+  let executable = cacheable ? cache[shell] : undefined;
+  if (!executable) {
+    const lookupEnv = Object.fromEntries(Object.entries(env).filter(([, value]) => value !== undefined));
+    executable = shell === "pwsh" ? await powershell(subprocess, platform, lookupEnv, signal)
+      : await subprocess.resolveExecutable("bash", lookupEnv, signal);
+    signal.throwIfAborted();
+    if (cacheable) cache[shell] = executable;
+  }
+  signal.throwIfAborted();
   if (shell === "pwsh") {
-    const executable = await powershell(subprocess, platform, lookupEnv, signal);
     return { env, argv: [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", POWERSHELL_ENCODING + entry.command] };
   }
-  if (shell !== "bash") throw new Error("Unsupported command shell");
-  const executable = await subprocess.resolveExecutable("bash", lookupEnv, signal);
-  signal.throwIfAborted();
   return { env, argv: [executable, "--noprofile", "--norc", "-c", entry.command] };
 }

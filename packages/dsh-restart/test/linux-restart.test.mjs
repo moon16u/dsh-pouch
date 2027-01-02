@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { endianness, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -101,6 +101,7 @@ test("systemd handoff checks MainPID again before restart and waits for a differ
     ready: (_plan, pid) => calls.push(pid),
   };
   await restartLinux(plan, options);
+  assert.equal(statSync(join(plan.home, "dsh-restart.pid")).mode & 0o777, 0o600);
   assert.deepEqual(calls, ["is-active", "show", "show", "restart", "show", 901]);
   let count = 0;
   await assert.rejects(restartLinux(plan, {

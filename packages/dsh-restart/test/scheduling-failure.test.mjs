@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -13,8 +15,11 @@ async function fixture(t, script = 'echo "inert launcher failed" >&2\nexit 23\n'
   const pkg = join(dir, "package");
   const env = { DSH_HOME: process.env.DSH_HOME, DSH_RESTART_DRY_RUN: process.env.DSH_RESTART_DRY_RUN, PATH: process.env.PATH };
   const disposers = [];
+  const dispose = () => {
+    for (const cleanup of disposers.splice(0)) cleanup();
+  };
   t.after(() => {
-    for (const dispose of disposers) dispose();
+    dispose();
     for (const [name, value] of Object.entries(env)) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
@@ -48,13 +53,17 @@ async function fixture(t, script = 'echo "inert launcher failed" >&2\nexit 23\n'
   });
   const agent = { session: { id: "owning-session" } };
   const marker = join(home, "restart-failed.json");
-  return { dir, home, pkg, commands, tool, route, sections, agent, marker };
+  return { dir, home, pkg, commands, tool, route, sections, agent, marker, dispose };
 }
 
 async function waitForMarker(path) {
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
-    if (existsSync(path)) return JSON.parse(readFileSync(path, "utf8"));
+    // An async write may have created the marker but not filled it yet.
+    if (existsSync(path)) {
+      const content = readFileSync(path, "utf8");
+      if (content) return JSON.parse(content);
+    }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   assert.fail("detached failure must produce a marker");
@@ -72,6 +81,43 @@ test("missing script returns a useful error through both commands and the tool",
   assert.equal(result.ok, false);
   assert.match(result.text, /ENOENT/);
   assert.equal(existsSync(join(f.home, `dsh-restart-helper-${process.pid}.sh`)), false);
+});
+
+test("disposal during async preflight cancels before writing or launching a helper", async (t) => {
+  const f = await fixture(t);
+  const pending = f.commands[0].handler({ agent: f.agent });
+  f.dispose();
+  const result = await pending;
+  assert.equal(result.kind, "error");
+  assert.match(result.text, /cancelled|disposed/);
+  assert.equal(existsSync(f.home), false);
+});
+
+test("disposal while preparing the final log prevents the detached launch", async (t) => {
+  const f = await fixture(t);
+  const write = fs.writeFile;
+  const hook = t.mock.method(fs, "writeFile", async (path, ...args) => {
+    await write(path, ...args);
+    if (path === join(f.home, "dsh-restart-helper.log")) f.dispose();
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = await f.tool.execute({}, { agent: f.agent });
+    assert.equal(result.ok, false);
+    assert.match(result.text, /cancelled|disposed/);
+    assert.equal(existsSync(join(f.home, "dsh-restart.schedule.status")), false);
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("a malformed shell script fails during preflight", async (t) => {
+  const f = await fixture(t, "if true; then\n");
+  const result = await f.tool.execute({}, { agent: f.agent });
+  assert.equal(result.ok, false);
+  assert.match(result.text, /bash -n/);
+  assert.equal(existsSync(f.home), false);
 });
 
 test("unwritable helper destination is returned instead of thrown", async (t) => {
@@ -95,7 +141,9 @@ test("missing launch dependencies fail before reporting scheduled success", asyn
 });
 
 test("background script error reaches the authenticated status route and prompt", async (t) => {
-  const f = await fixture(t);
+  // The last 2048 bytes start on a continuation byte of 界.
+  const detail = "inert launcher failed".padStart(2047, " ");
+  const f = await fixture(t, `printf 'discarded界${detail}' >&2\nexit 23\n`);
   const result = await f.commands[0].handler({ agent: f.agent });
   assert.equal(result.kind, "success");
   const duplicate = await f.tool.execute({}, { agent: f.agent });
@@ -105,6 +153,8 @@ test("background script error reaches the authenticated status route and prompt"
   assert.equal(failure.sessionId, "owning-session");
   assert.match(failure.reason, /code 23/);
   assert.match(failure.reason, /inert launcher failed/);
+  assert.doesNotMatch(failure.reason, /discarded|�/);
+  assert.equal(statSync(f.marker).mode & 0o777, 0o600);
   assert.equal(failure.logPath, join(f.home, "dsh-restart.schedule.log"));
   assert.deepEqual(f.route.methods, ["GET"]);
   assert.equal(f.route.path, "/api/dsh-restart/status");
@@ -153,7 +203,7 @@ test("a marker write failure still leaves the failure visible to GUI and model c
   let failure;
   while (Date.now() < deadline) {
     failure = (await (await f.route.fetch()).json()).failure;
-    if (failure) break;
+    if (failure && logged.mock.callCount()) break;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   assert.match(failure?.reason ?? "", /code 23/);
@@ -161,28 +211,41 @@ test("a marker write failure still leaves the failure visible to GUI and model c
   assert.equal(logged.mock.callCount(), 1);
 });
 
-test("successful launcher produces no failure and releases the scheduling guard", async (t) => {
+test("a running worker keeps the guard past 8s and releases it on success", async (t) => {
   const f = await fixture(t, "exit 0\n");
   const result = await f.commands[0].handler({ agent: f.agent });
   assert.equal(result.kind, "success");
-  await new Promise((resolve) => setTimeout(resolve, 3500));
-  assert.match(readFileSync(join(f.home, "dsh-restart.schedule.status"), "utf8"), / 0\n$/);
+  const status = join(f.home, "dsh-restart.schedule.status");
+  await t.waitFor(() => assert.match(readFileSync(status, "utf8"), / running\n$/));
+  const later = Date.now() + 9000;
+  const clock = t.mock.method(Date, "now", () => later);
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.equal(existsSync(f.marker), false);
+  assert.match((await f.tool.execute({}, { agent: f.agent })).text, /already scheduled/);
+  clock.mock.restore();
+  await t.waitFor(() => assert.match(readFileSync(status, "utf8"), / 0\n$/), { timeout: 5000 });
   assert.equal((await (await f.route.fetch()).json()).failure, null);
   assert.equal(existsSync(f.marker), false);
   const script = join(f.pkg, "scripts", "dsh-restart.sh");
   renameSync(script, `${script}.unavailable`);
-  const next = await f.tool.execute({}, { agent: f.agent });
-  assert.match(next.text, /ENOENT/, "completed attempts must not leave the scheduling guard locked");
+  await t.waitFor(async () => {
+    const next = await f.tool.execute({}, { agent: f.agent });
+    assert.match(next.text, /ENOENT/, "completed attempts must not leave the scheduling guard locked");
+  });
 });
 
 test("status excludes unrelated, malformed and stale failure markers", async (t) => {
   const f = await fixture(t);
+  assert.equal((await (await f.route.fetch()).json()).failure, null);
   mkdirSync(f.home);
   for (const content of ['{', '{"reason":"worker failure"}']) {
     writeFileSync(f.marker, content);
     assert.equal((await (await f.route.fetch()).json()).failure, null);
   }
   writeFileSync(f.marker, '{"source":"schedule","attemptId":"stale"}');
+  const response = f.route.fetch();
+  assert.ok(response instanceof Promise);
+  assert.deepEqual((await (await response).json()).failure, { source: "schedule", attemptId: "stale" });
   const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
   utimesSync(f.marker, old, old);
   assert.equal((await (await f.route.fetch()).json()).failure, null);

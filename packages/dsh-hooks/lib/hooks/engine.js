@@ -5,9 +5,9 @@ import { bounded, parseOutput, runCommand } from "./runner.js";
 
 const empty = () => ({ block: false, ask: false, contexts: [] });
 const message = (error) => String(error?.message ?? error);
+const MAX_ACTIVE = 4;
 
-function reviewedEntry(entries, key, digest) {
-  const entry = entries.find((item) => item.key === key);
+function reviewedEntry(entry, digest) {
   if (!entry || entry.error || entry.hash !== digest) throw new Error("Hook changed; refresh and review it again");
   return entry;
 }
@@ -51,21 +51,30 @@ export class HookEngine {
   inspect(cwd) {
     const canonical = realpathSync(cwd);
     if (!this.roots.has(canonical)) throw new Error("Workspace is not attached to this host");
-    return { ...this.#readWorkspace(canonical), roots: [...this.roots], events: EVENTS };
-  }
-  #readWorkspace(cwd) {
-    const view = discover({ cwd, home: this.home, profile: this.profile, profileConfig: this.config().profileConfig });
+    const view = this.#readWorkspace(canonical, false);
     for (const entry of view.entries) {
-      try {
-        entry.hash = fingerprint(entry);
-        entry.trusted = this.store.trusted(entry.key, entry.hash);
-      } catch (error) { entry.error = message(error); entry.trusted = false; }
+      this.#checkTrust(entry);
       entry.disabled = this.store.disabled(entry.key);
     }
-    return { ...view, enabled: this.config().enabled };
+    return { ...view, roots: [...this.roots], events: EVENTS };
+  }
+  #readWorkspace(cwd, requireValid = true) {
+    const { enabled, profileConfig } = this.config();
+    const view = discover({ cwd, home: this.home, profile: this.profile, profileConfig });
+    if (requireValid) {
+      const invalid = view.sources.filter((source) => source.error);
+      if (invalid.length) throw new Error(invalid.map((source) => `${source.id}: ${source.error}`).join("; "));
+    }
+    return { ...view, enabled };
+  }
+  #checkTrust(entry) {
+    try {
+      entry.hash = fingerprint(entry);
+      entry.trusted = this.store.trusted(entry.key, entry.hash);
+    } catch (error) { entry.error = message(error); entry.trusted = false; }
   }
   current(cwd, key, digest) {
-    return reviewedEntry(this.inspect(cwd).entries, key, digest);
+    return reviewedEntry(this.inspect(cwd).entries.find((entry) => entry.key === key), digest);
   }
   change(action, cwd, key, digest) {
     if (action === "disable" || action === "revoke") {
@@ -79,7 +88,7 @@ export class HookEngine {
   }
   async slot(signal) {
     if (signal.aborted) throw signal.reason;
-    if (this.active < 4) { this.active++; return; }
+    if (this.active < MAX_ACTIVE) { this.active++; return; }
     if (this.queue.length >= 64) throw new Error("Hook execution queue is full");
     await new Promise((resolve, reject) => {
       const entry = { resolve, reject, signal };
@@ -99,6 +108,10 @@ export class HookEngine {
       queued.resolve();
     } else this.active--;
   }
+  #track(task) {
+    this.pending.add(task);
+    void task.finally(() => this.pending.delete(task)).catch(() => {});
+  }
   dispatch(event, agent, extra = {}, identity, signal, modelSelection) {
     if (!this.config().enabled || this.lifetime.signal.aborted) return Promise.resolve(empty());
     const failure = (error) => {
@@ -113,6 +126,7 @@ export class HookEngine {
     const key = JSON.stringify([agent.session.header.id, cwd, event, identity]);
     if (this.seen.has(key)) return this.seen.get(key);
     const task = this.dispatchOnce(event, agent, cwd, extra, identity, signal, modelSelection).catch(failure);
+    this.#track(task);
     this.seen.set(key, task);
     // Entries are scoped to event instances; repeat Stop checks intentionally use new identities.
     if (this.seen.size > 2048) this.seen.delete(this.seen.keys().next().value);
@@ -120,31 +134,46 @@ export class HookEngine {
   }
   async dispatchOnce(event, agent, cwd, extra, identity, signal, modelSelection) {
     const view = this.#readWorkspace(cwd);
-    const invalid = view.sources.filter((source) => source.error);
-    if (invalid.length) throw new Error(invalid.map((source) => `${source.id}: ${source.error}`).join("; "));
     const { id, origin, parentSession, version } = agent.session.header;
     // In v4 an absent origin means an ordinary session, including historical forks.
     const subagent = origin === "subagent" || (origin == null && (version ?? 0) < 4 && !!parentSession);
     const matchInput = extra.tool_name ?? extra.source ?? extra.trigger ?? "";
     const selected = [];
+    const skippedRecords = [];
     for (const entry of view.entries) {
-      if (entry.event !== event || !entry.enabled || entry.disabled || (subagent && !entry.subagents) ||
+      if (entry.event !== event || !entry.enabled || this.store.disabled(entry.key) || (subagent && !entry.subagents) ||
           !matches(entry.matcher, matchInput)) continue;
+      this.#checkTrust(entry);
+      entry.disabled = false;
       if (entry.trusted && !entry.error) selected.push(entry);
-      else this.finishRecord(this.createRecord(entry, id, identity, extra), entry.error ? "invalid" : "untrusted",
-        entry.error ?? "Not executed: review and trust this definition in the Hooks UI.");
+      else skippedRecords.push({
+        ...this.createRecord(entry, id, identity, extra),
+        status: entry.error ? "invalid" : "untrusted",
+        error: entry.error ?? "Not executed: review and trust this definition in the Hooks UI.",
+      });
     }
-    if (!selected.length) return empty();
 
-    const model = modelSelection?.model ?? agent.model?.current?.()?.model ?? agent.options?.model ?? null;
-    const input = { ...extra, hook_event_name: event, session_id: id, cwd, event_id: String(identity), model };
-    if (Buffer.byteLength(JSON.stringify(input)) > 1024 * 1024) throw new Error("Hook input exceeds 1 MiB");
+    // Capture the event before ledger I/O can yield to a model or session change.
+    let input, stdinData;
+    try {
+      if (!selected.length) return empty();
+      const model = modelSelection?.model ?? agent.model?.current?.()?.model ?? agent.options?.model ?? null;
+      input = { ...extra, hook_event_name: event, session_id: id, cwd, event_id: String(identity), model };
+      const rawInput = JSON.stringify(input);
+      if (Buffer.byteLength(rawInput) > 1024 * 1024) throw new Error("Hook input exceeds 1 MiB");
+      stdinData = rawInput + "\n";
+    } finally {
+      for (const record of skippedRecords) await this.finishRecordAsync(record);
+    }
     const jobs = [];
     for (const entry of selected) {
-      const job = this.run(entry, input, signal, agent.session);
-      this.pending.add(job);
-      void job.finally(() => this.pending.delete(job)).catch(() => {});
-      if (!entry.async && !EVENTS[event].observe) jobs.push(job);
+      const background = entry.async || EVENTS[event].observe;
+      // Preserve immediate background startup without waiting on queued slots or command completion.
+      const started = background && this.active < MAX_ACTIVE ? Promise.withResolvers() : undefined;
+      const job = this.run(entry, input, signal, agent.session, stdinData, started?.resolve);
+      this.#track(job);
+      if (started) jobs.push(started.promise);
+      else if (!background) jobs.push(job);
     }
     const results = await Promise.all(jobs);
     return {
@@ -160,49 +189,85 @@ export class HookEngine {
       sessionId, startedAt: new Date().toISOString(), status: "running",
       ...(extra.parent_session_id ? { parentSessionId: extra.parent_session_id, childSessionId: extra.agent_id } : {}) };
   }
-  finishRecord(record, status = record.status, error = record.error) {
-    Object.assign(record, { status, error, endedAt: new Date().toISOString() });
-    try { this.store.record(record); }
+  async finishRecordAsync(record) {
+    record.endedAt = new Date().toISOString();
+    try { await this.store.recordAsync(record); }
     catch (error) { this.logger?.warn?.(`dsh-hooks: cannot persist execution status: ${message(error)}`); }
   }
-  async run(entry, input, signal, session) {
+  async run(entry, input, signal, session, stdinData, started) {
     const record = this.createRecord(entry, input.session_id, input.event_id, input);
-    const inWorkspace = () => this.localCwd(session) === entry.cwd;
     const combined = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
     let occupied = false;
+    let infrastructure = false;
+    let skippedReason;
     let parsed = empty();
+    const verifyReady = () => {
+      let view;
+      try { view = this.#readWorkspace(entry.cwd); }
+      catch (error) { infrastructure = true; throw error; }
+      const current = view.entries.find((item) => item.key === entry.key);
+      if (current) this.#checkTrust(current);
+      reviewedEntry(current, entry.hash);
+      if (!view.enabled || !current.trusted || this.store.disabled(current.key) || !current.enabled) {
+        skippedReason = "Hook disabled, revoked or changed before execution.";
+        return false;
+      }
+      return true;
+    };
+    const inWorkspace = () => {
+      if (this.localCwd(session) !== entry.cwd) return false;
+      if (!verifyReady()) throw new Error(skippedReason);
+      return true;
+    };
     try {
       await this.slot(combined);
       occupied = true;
-      // Recheck after waiting: editing/revoking a queued hook invalidates that launch.
-      if (!inWorkspace()) {
+      // Persist before launch, then recheck after both the queue and disk I/O.
+      await this.store.recordAsync(record);
+      combined.throwIfAborted();
+      if (this.localCwd(session) !== entry.cwd) {
         record.status = "skipped";
         record.error = "Working directory or execution host changed before execution.";
         return empty();
       }
       // SessionEnd may already have detached this workspace from the UI.
-      const current = reviewedEntry(this.#readWorkspace(entry.cwd).entries, entry.key, entry.hash);
-      if (!this.config().enabled || !current.trusted || current.disabled || !current.enabled) {
+      if (!verifyReady()) {
         record.status = "skipped";
-        record.error = "Hook disabled, revoked or changed before execution.";
+        record.error = skippedReason;
         return empty();
       }
-      this.store.record(record);
-      const result = await this.execute(this.subprocess, entry, input, combined, inWorkspace);
+      if (started) {
+        started(empty());
+        started = undefined;
+      }
+      const result = await this.execute(this.subprocess, entry, input, combined, inWorkspace, stdinData);
+      if (skippedReason) {
+        record.status = "skipped";
+        record.error = skippedReason;
+        return empty();
+      }
+      if (infrastructure) throw new Error(result.error);
       Object.assign(record, { status: result.status, exitCode: result.exitCode, error: result.error,
-        stderr: this.redact(bounded(result.stderr ?? "", 4096), entry), stderrTruncated: result.stderrTruncated });
+        stderr: bounded(this.redact(result.stderr ?? "", entry), 4096), stderrTruncated: result.stderrTruncated });
       parsed = parseOutput(entry, result);
       if (parsed.block) record.status = "blocked";
-      if (parsed.block || parsed.ask) record.decisionReason = this.redact(parsed.reason, entry);
+      if (parsed.block || parsed.ask) record.decisionReason = bounded(this.redact(parsed.reason, entry), 4096);
       if (parsed.contexts.length) record.contextBytes = parsed.contexts.reduce((sum, text) => sum + Buffer.byteLength(text), 0);
       return entry.async || EVENTS[entry.event].observe ? empty() : parsed;
     } catch (error) {
+      if (skippedReason) {
+        record.status = "skipped";
+        record.error = skippedReason;
+        return empty();
+      }
       record.status = combined.aborted ? "cancelled" : "error";
-      record.error = this.redact(message(error), entry);
-      return { block: !combined.aborted && entry.onError === "block", reason: record.error, contexts: [] };
+      record.error = bounded(this.redact(message(error), entry), 4096);
+      const gate = !entry.async && !EVENTS[entry.event].observe && ((infrastructure && EVENTS[entry.event].block) || entry.onError === "block");
+      return { block: !combined.aborted && gate, reason: record.error, contexts: [] };
     } finally {
+      started?.(empty());
       if (occupied) this.release();
-      this.finishRecord(record);
+      await this.finishRecordAsync(record);
     }
   }
   redact(text, entry) {
@@ -212,6 +277,7 @@ export class HookEngine {
   async dispose() {
     this.lifetime.abort(new Error("Hook plugin disposed"));
     await Promise.allSettled([...this.pending]);
+    await this.store.idle?.();
     this.seen.clear();
     this.workspaces.clear();
   }

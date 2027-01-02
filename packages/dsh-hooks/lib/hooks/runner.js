@@ -1,5 +1,5 @@
 import { EVENTS } from "./config.js";
-import { commandSpec } from "./shell.js";
+import { commandSpec, evictCachedShell } from "./shell.js";
 
 export function bounded(text, bytes) {
   const buffer = Buffer.from(String(text));
@@ -10,21 +10,22 @@ export function bounded(text, bytes) {
 }
 
 /** No shell interpolation of event data: JSON goes exclusively through stdin. */
-export async function runCommand(subprocess, entry, input, signal, inWorkspace) {
+export async function runCommand(subprocess, entry, input, signal, inWorkspace, stdinData) {
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(new Error("hook timeout")), entry.timeout * 1000);
   const combined = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+  let spec;
   let handle;
   try {
     if (combined.aborted) throw combined.reason;
-    const spec = await commandSpec(subprocess, entry, combined);
+    spec = await commandSpec(subprocess, entry, combined);
     combined.throwIfAborted();
     // Shell resolution awaits the provider. A host or worktree switch can commit meanwhile.
     if (inWorkspace && !inWorkspace()) return { status: "cancelled", error: "Hook workspace changed before spawn." };
     handle = subprocess.spawn({
       ...spec,
       cwd: entry.cwd,
-      stdio: { stdin: { data: JSON.stringify(input) + "\n" },
+      stdio: { stdin: { data: stdinData ?? (JSON.stringify(input) + "\n") },
         stdout: { maxBytes: entry.maxOutputBytes }, stderr: { maxBytes: entry.maxOutputBytes } },
       graceMs: 500, signal: combined,
     });
@@ -39,6 +40,9 @@ export async function runCommand(subprocess, entry, input, signal, inWorkspace) 
       error: outcome.exitCode !== 0 && outcome.exitCode !== 2 ? `Command exited with ${outcome.exitCode ?? outcome.signal}` : undefined,
       stdout: stdout.text, stderr: stderr.text, exitCode: outcome.exitCode, stderrTruncated: stderr.lossy };
   } catch (error) {
+    if (spec && (error?.name === "SubprocessExecutableNotFoundError" || error?.code === "ENOENT")) {
+      evictCachedShell(subprocess, entry, spec.argv[0]);
+    }
     return { status: signal?.aborted ? "cancelled" : deadline.signal.aborted ? "timeout" : "error", error: String(error?.message ?? error) };
   } finally {
     clearTimeout(timer);

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runNativeRestart, validateNativePlan, webResponds } from "../lib/native-worker.js";
@@ -80,6 +80,13 @@ test("a failed spawn records an actionable failure and a native retry plan", asy
 
 test("startup timeout retains the replacement PID so retry cannot duplicate it", async (t) => {
   const { plan, marker } = fixture(t);
+  const files = [marker, join(plan.home, "dsh-web.out.log"), join(plan.home, "dsh-restart.pid")];
+  if (process.platform !== "win32") {
+    for (const file of files) {
+      writeFileSync(file, "");
+      chmodSync(file, 0o644);
+    }
+  }
   await runNativeRestart(plan, {
     alive: (pid) => pid === 22, responds: async () => false,
     sleep: async () => {}, spawn: spawner([]), errorPage: false,
@@ -87,6 +94,9 @@ test("startup timeout retains the replacement PID so retry cannot duplicate it",
   const failure = JSON.parse(readFileSync(marker, "utf8"));
   assert.match(failure.reason, /30 seconds/);
   assert.equal(failure.nativePlan.ownerPid, 22);
+  if (process.platform !== "win32") {
+    for (const file of files) assert.equal(statSync(file).mode & 0o777, 0o600);
+  }
 });
 
 test("an error page occupies the port but only a successful response or 401 counts as ready", async () => {

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { parseConfig, matches, validateMatcher, discover, fingerprint, EVENTS } from "../lib/hooks/config.js";
@@ -91,6 +92,65 @@ test("duplicate ids, unsupported shapes and regex matchers are rejected", () => 
   assert.equal(matches("tool-?", "tool-ab"), false);
   assert.equal(matches("*", ""), true);
 });
+test("glob alternatives backtrack within a branch and retain empty and bounded input semantics", () => {
+  for (const [pattern, input, expected] of [
+    ["", "", true], ["", "x", false], ["*", null, true], ["?", "", false], ["?", "x", true],
+    ["??", "🌙", true], ["a|b|c", "c", true], ["a||c", "", true], ["a|", "b", false],
+    ["*ab?c", "abxabzc", true], ["*ab?c", "abxabc", false], ["a**b*c?", "aabbbcc", true],
+    ["b*e|a*x|c?", "abce", false], ["*y", "x".repeat(512) + "y", false],
+    ["*x", "x".repeat(512) + "y", true],
+  ]) assert.equal(matches(pattern, input), expected, `${pattern} / ${input}`);
+  assert.equal(validateMatcher(""), "*");
+  assert.throws(() => validateMatcher("x".repeat(257)));
+  assert.throws(() => validateMatcher(Array(17).fill("x").join("|")));
+});
+
+function trackReads(t) {
+  const files = [];
+  const original = fs.readFileSync;
+  fs.readFileSync = (file, ...args) => { files.push(file); return original(file, ...args); };
+  syncBuiltinESMExports();
+  t.after(() => { fs.readFileSync = original; syncBuiltinESMExports(); });
+  return files;
+}
+
+test("cached discovery refreshes source edits, failures, replacements and missing files immediately", (t) => {
+  const f = fixture(t);
+  const file = path.join(f.home, "hooks.json");
+  const inspect = () => f.engine.inspect(f.cwd);
+  const reads = trackReads(t);
+  const count = () => reads.filter((name) => name === file).length;
+  assert.equal(inspect().sources[1].present, false);
+  fs.writeFileSync(file, document());
+  const first = inspect().entries[1];
+  first.env.SECRET = "changed";
+  first.watchFiles.push("missing");
+  assert.deepEqual(inspect().entries[1].env, {});
+  assert.deepEqual(inspect().entries[1].watchFiles, []);
+  assert.equal(count(), 1);
+  fs.writeFileSync(file, document().replace("hello", "world"));
+  assert.equal(inspect().entries[1].command, "printf world");
+  assert.equal(count(), 2);
+  for (const invalid of ["{", '{"hooks":[] }']) {
+    fs.writeFileSync(file, invalid);
+    const error = inspect().sources[1].error;
+    assert.ok(error);
+    assert.equal(inspect().sources[1].error, error);
+  }
+  assert.equal(count(), 4);
+  fs.writeFileSync(file, " ".repeat(256 * 1024 + 1));
+  assert.match(inspect().sources[1].error, /regular file/);
+  assert.equal(count(), 4);
+  fs.writeFileSync(file, document());
+  assert.equal(inspect().entries.length, 2);
+  fs.renameSync(file, file + ".backup");
+  fs.symlinkSync(file + ".backup", file);
+  assert.match(inspect().sources[1].error, /regular file/);
+  fs.unlinkSync(file);
+  assert.equal(inspect().sources[1].present, false);
+  assert.equal(inspect().entries.length, 1);
+});
+
 test("three configuration sources accumulate with distinct identities; no implicit Codex import", (t) => {
   const f = fixture(t);
   fs.mkdirSync(path.join(f.cwd, ".dsh"));
@@ -168,6 +228,103 @@ test("untrusted hooks never launch; trust, revoke, disable and definition change
   await f.engine.dispatch("SessionStart", f.agent, {}, "e");
   assert.equal(f.calls.length, 1);
 });
+test("dispatch and launch only read matching pins, while inspection reads every pin", async (t) => {
+  const hook = (id) => ({ id, type: "command", command: ":", watchFiles: [id] });
+  const f = fixture(t, JSON.stringify({ hooks: {
+    SessionStart: [{ matcher: "startup", hooks: [hook("selected"), { ...hook("off"), enabled: false }, hook("disabled")] },
+      { matcher: "resume", hooks: [hook("other")] }],
+    Stop: [{ hooks: [hook("stop")] }],
+  } }));
+  const names = ["selected", "off", "disabled", "other", "stop"];
+  for (const name of names) fs.writeFileSync(path.join(f.cwd, name), "a");
+  trustAll(f);
+  const disabled = f.engine.inspect(f.cwd).entries.find((entry) => entry.id === "disabled");
+  f.engine.change("disable", f.cwd, disabled.key);
+  const reads = trackReads(t);
+  const pins = () => reads.filter((file) => path.dirname(file) === f.cwd).map((file) => path.basename(file));
+  const dispatch = (id) => f.engine.dispatch("SessionStart", f.agent, { source: "startup" }, id);
+  await dispatch("first");
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(pins(), ["selected", "selected"]);
+  fs.writeFileSync(path.join(f.cwd, "selected"), "b");
+  await dispatch("edited");
+  assert.equal(f.store.history(f.cwd)[0].status, "untrusted");
+  fs.unlinkSync(path.join(f.cwd, "selected"));
+  await dispatch("deleted");
+  assert.equal(f.store.history(f.cwd)[0].status, "invalid");
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(pins(), ["selected", "selected", "selected"]);
+  fs.writeFileSync(path.join(f.cwd, "selected"), "a");
+  reads.length = 0;
+  f.engine.inspect(f.cwd);
+  assert.deepEqual(pins(), names);
+});
+
+test("write-ahead record reaches disk before execute and a crash is never replayed", async (t) => {
+  let disk, recovered;
+  const f = fixture(t, document(), async () => {
+    disk = JSON.parse(fs.readFileSync(f.store.path, "utf8")).runs;
+    recovered = new HookStore(f.store.path).history(f.cwd);
+    return { status: "completed", exitCode: 0 };
+  });
+  trustAll(f);
+  await f.engine.dispatch("SessionStart", f.agent, {}, "audit");
+  assert.equal(disk[0].status, "running");
+  assert.equal(recovered[0].status, "interrupted");
+  const final = new HookStore(f.store.path).history(f.cwd);
+  assert.equal(final.length, 1);
+  assert.equal(final[0].id, disk[0].id);
+  assert.equal(final[0].status, "completed");
+});
+
+test("changes during the running write invalidate launch, including errors in another source", async (t) => {
+  const f = fixture(t, document([{ id: "test", type: "command", command: ":", watchFiles: ["pin"] }]));
+  const pin = path.join(f.cwd, "pin");
+  fs.writeFileSync(pin, "a");
+  trustAll(f);
+  const record = f.store.recordAsync.bind(f.store);
+  f.store.recordAsync = async (run) => {
+    if (run.eventId === "failure" && run.status === "running") throw new Error("audit failed");
+    await record(run);
+    if (run.status !== "running") return;
+    if (run.eventId === "edit") fs.writeFileSync(pin, "b");
+    if (run.eventId === "invalid") fs.writeFileSync(path.join(f.home, "hooks.json"), '{"hooks":[]}');
+  };
+  for (const id of ["failure", "edit", "invalid"]) {
+    fs.writeFileSync(pin, "a");
+    await f.engine.dispatch("SessionStart", f.agent, {}, id);
+    assert.equal(f.store.history(f.cwd)[0].status, "error");
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test("multiple commands share one serialized stdin while execute still receives the input object", async (t) => {
+  const inputs = [], payloads = [];
+  let serializations = 0;
+  const extra = { prompt: { toJSON() { serializations++; return "hello"; } } };
+  const f = fixture(t, document(["one", "two"].map((id) => ({ id, type: "command", command: ":" }))),
+    async (...args) => { inputs.push(args[2]); return runCommand(...args); });
+  f.engine.subprocess = {
+    terminalEnvironment: async () => ({ platform: "posix" }),
+    resolveExecutable: async () => "/bin/bash",
+    spawn({ stdio }) {
+      payloads.push(stdio.stdin.data);
+      const stream = { readFrom: () => ({ text: "" }) };
+      return { done: Promise.resolve({ exitCode: 0 }), collected: { stdout: stream, stderr: stream },
+        terminate() {}, waitForExit: async () => true };
+    },
+  };
+  trustAll(f);
+  await f.engine.dispatch("SessionStart", f.agent, extra, "shared");
+  assert.equal(serializations, 1);
+  assert.equal(inputs[0].prompt, extra.prompt);
+  assert.equal(inputs[1], inputs[0]);
+  assert.equal(payloads.length, 2);
+  assert.equal(payloads[0], payloads[1]);
+  assert.ok(payloads[0].endsWith("\n"));
+  assert.equal(JSON.parse(payloads[0]).prompt, "hello");
+});
+
 test("same event identity executes once, but new event identities execute again", async (t) => {
   const f = fixture(t); trustAll(f);
   const [one, two] = await Promise.all([
@@ -191,17 +348,21 @@ test("master switch, matcher and subagent policy gate dispatch", async (t) => {
 test("bounded parallel scheduling rechecks revocations of queued hooks", async (t) => {
   let active = 0; let maximum = 0;
   const finish = [];
+  const started = Promise.withResolvers();
   const f = fixture(t, document(Array.from({ length: 6 }, (_, i) => ({
     id: `h${i}`, type: "command", command: ":",
   }))), async () => {
     maximum = Math.max(maximum, ++active);
-    await new Promise((resolve) => finish.push(resolve));
+    await new Promise((resolve) => {
+      finish.push(resolve);
+      if (finish.length === 4) started.resolve();
+    });
     active--;
     return { status: "completed", stdout: "", exitCode: 0 };
   });
   trustAll(f);
   const job = f.engine.dispatch("SessionStart", f.agent, {}, "one");
-  await new Promise((r) => setTimeout(r, 10));
+  await started.promise;
   assert.equal(f.engine.active, 4);
   for (const entry of f.engine.inspect(f.cwd).entries.slice(4)) f.engine.change("revoke", f.cwd, entry.key, entry.hash);
   for (const done of finish) done();
@@ -647,6 +808,41 @@ for (const event of ["PreToolUse", "PostToolUse"]) {
     await run("empty");
   });
 }
+
+test("SubagentStart captures the model before persisting an untrusted match", async (t) => {
+  const calls = [];
+  const f = fixture(t, document([
+    { id: "pending", type: "command", command: ":" },
+    { id: "approved", type: "command", command: ":" },
+  ], "SubagentStart"), async (subprocess, entry, input, signal, inWorkspace, stdin) => {
+    calls.push([entry.id, input.model, JSON.parse(stdin).model]);
+    return { status: "completed", exitCode: 0 };
+  });
+  const [, approved] = f.engine.inspect(f.cwd).entries;
+  f.engine.change("trust", f.cwd, approved.key, approved.hash);
+  let currentModel = "original";
+  f.agent.model = { current: () => ({ model: currentModel }) };
+  const dispatch = f.engine.dispatch("SubagentStart", f.agent, {}, "start");
+  currentModel = "next";
+  await dispatch;
+  await Promise.all(f.engine.pending);
+  assert.deepEqual(calls, [["approved", "original", "original"]]);
+  assert.equal(f.store.history(f.cwd).find((run) => run.hookId === "pending").status, "untrusted");
+});
+
+test("rejected event input still persists skipped matches", async (t) => {
+  const f = fixture(t, document([
+    { id: "invalid", type: "command", command: ":", watchFiles: ["missing"] },
+    { id: "pending", type: "command", command: ":" },
+    { id: "approved", type: "command", command: ":" },
+  ]));
+  const approved = f.engine.inspect(f.cwd).entries[2];
+  f.engine.change("trust", f.cwd, approved.key, approved.hash);
+  const result = await f.engine.dispatch("SessionStart", f.agent, { data: "x".repeat(1024 * 1024) }, "large");
+  assert.match(result.reason, /Hook input exceeds 1 MiB/);
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(new HookStore(f.store.path).data.runs.map((run) => run.status), ["invalid", "untrusted"]);
+});
 
 function eventsDocument(events, options = {}) {
   return JSON.stringify({ hooks: Object.fromEntries(events.map((name) =>

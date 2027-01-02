@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { commandSpec, POWERSHELL_ENCODING } from "../lib/hooks/shell.js";
 import { parseConfig, discover, fingerprint } from "../lib/hooks/config.js";
 import { runCommand } from "../lib/hooks/runner.js";
-import { HookStore, replaceState } from "../lib/hooks/store.js";
+import { HookStore, replaceState, replaceStateAsync } from "../lib/hooks/store.js";
 
 const definition = (changes = {}) => parseConfig(JSON.stringify({ hooks: { SessionStart: [{ hooks: [
   { id: "platform", type: "command", command: "echo test", ...changes },
@@ -48,6 +49,105 @@ for (const [platform, shell] of [["windows", "bash"], ["posix", "pwsh"]]) {
     assert.equal(spec.argv.includes("-Command"), shell === "pwsh");
   });
 }
+
+test("shell lookups are isolated by provider and shell, and explicit paths always bypass the cache", async () => {
+  for (const platform of ["posix", "windows"]) {
+    let probes = 0;
+    const calls = [];
+    const subprocess = {
+      terminalEnvironment: async () => { probes++; return { platform }; },
+      resolveExecutable: async (name, env) => { calls.push({ name, env }); return `exe-${calls.length}`; },
+    };
+    for (const shell of ["bash", "pwsh"]) {
+      const launch = async (env = {}) => (await commandSpec(subprocess, definition({ shell, env }), signal())).argv[0];
+      const first = await launch();
+      assert.equal(await launch({ OTHER: "x" }), first);
+      for (const key of ["PATH", "Path"]) {
+        const custom = await launch({ [key]: "private" });
+        assert.notEqual(custom, first);
+        assert.notEqual(await launch({ [key]: "private" }), custom);
+        assert.equal(calls.at(-1).env[platform === "windows" ? "PATH" : key], "private");
+      }
+      assert.equal(await launch(), first);
+    }
+    assert.equal(probes, 1);
+    assert.equal(calls.length, 10);
+    await assert.rejects(commandSpec(subprocess, definition(), AbortSignal.abort()), /abort/i);
+    await commandSpec({ ...subprocess }, definition(), signal());
+    assert.equal(probes, 2);
+    assert.equal(calls.length, 11);
+  }
+});
+
+test("PATHEXT overrides bypass Windows executable caching only, regardless of casing", async () => {
+  for (const platform of ["windows", "posix"]) {
+    const lookups = [];
+    const subprocess = {
+      terminalEnvironment: async () => ({ platform }),
+      resolveExecutable: async (name, env) => { lookups.push(env); return `exe-${lookups.length}`; },
+    };
+    const launch = async (env) => (await commandSpec(subprocess, definition({ env }), signal())).argv[0];
+    const original = await launch({});
+    for (const key of ["PATHEXT", "PathExt", "pathext"]) {
+      const env = { [key]: ".EXE;.CMD" };
+      const first = await launch(env);
+      if (platform === "windows") {
+        assert.notEqual(first, original);
+        assert.notEqual(await launch(env), first);
+        assert.equal(lookups.at(-1).PATHEXT, env[key]);
+      } else assert.equal(first, original);
+      assert.equal(await launch({}), original);
+    }
+  }
+});
+
+test("a missing executable evicts the failed shell for the next launch without replay", async () => {
+  for (const error of [missing(), Object.assign(new Error("gone"), { code: "ENOENT" })]) {
+    let lookups = 0;
+    const spawns = [];
+    const subprocess = {
+      terminalEnvironment: async () => ({ platform: "posix" }),
+      resolveExecutable: async () => `exe-${++lookups}`,
+      spawn({ argv }) {
+        spawns.push(argv[0]);
+        if (spawns.length === 1) throw error;
+        const stream = { readFrom: () => ({ text: "" }) };
+        return { done: Promise.resolve({ exitCode: 0 }), collected: { stdout: stream, stderr: stream },
+          terminate() {}, waitForExit: async () => true };
+      },
+    };
+    await commandSpec(subprocess, definition(), signal());
+    const other = definition({ shell: "pwsh" });
+    await commandSpec(subprocess, other, signal());
+    assert.equal((await runCommand(subprocess, definition(), {})).status, "error");
+    assert.deepEqual(spawns, ["exe-1"]);
+    assert.equal((await commandSpec(subprocess, other, signal())).argv[0], "exe-2");
+    assert.equal((await runCommand(subprocess, definition(), {})).status, "completed");
+    assert.deepEqual(spawns, ["exe-1", "exe-3"]);
+  }
+});
+
+test("aborted and missing provider lookups retry on the next call", async () => {
+  let probes = 0, resolutions = 0;
+  const platformAbort = new AbortController();
+  const shellAbort = new AbortController();
+  const subprocess = {
+    terminalEnvironment: async () => {
+      if (++probes === 1) platformAbort.abort();
+      return { platform: "posix" };
+    },
+    resolveExecutable: async () => {
+      if (++resolutions === 1) throw missing();
+      if (resolutions === 2) shellAbort.abort();
+      return `exe-${resolutions}`;
+    },
+  };
+  await assert.rejects(commandSpec(subprocess, definition(), platformAbort.signal), /abort/i);
+  await assert.rejects(commandSpec(subprocess, definition(), signal()), /not on PATH/);
+  await assert.rejects(commandSpec(subprocess, definition(), shellAbort.signal), /abort/i);
+  assert.equal((await commandSpec(subprocess, definition(), signal())).argv[0], "exe-3");
+  assert.equal(probes, 2);
+});
 
 test("Windows PowerShell fallback probes installation, PATH and legacy executable in order", async () => {
   const calls = [];
@@ -151,6 +251,111 @@ test("Windows atomic retries are bounded and POSIX or permanent failures never r
     }), /failure/);
     assert.equal(calls, 1);
   }
+});
+
+test("Windows async replacement yields during bounded sharing retries without Atomics.wait", async (t) => {
+  t.mock.method(Atomics, "wait", () => assert.fail("blocking retry"));
+  let yielded = false, attempts = 0;
+  setImmediate(() => { yielded = true; });
+  await replaceStateAsync("temp", "target", { platform: "win32", rename: async () => {
+    if (++attempts === 1) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    assert.ok(yielded);
+  } });
+  assert.equal(attempts, 2);
+  for (const code of ["EACCES", "EBUSY", "EPERM"]) {
+    const delays = [];
+    await assert.rejects(replaceStateAsync("temp", "target", { platform: "win32",
+      rename: async () => { throw Object.assign(new Error("busy"), { code }); },
+      wait: async (ms) => delays.push(ms),
+    }), /busy/);
+    assert.deepEqual(delays, [20, 40, 80, 160, 200, 200, 200, 200]);
+  }
+});
+
+function ledger(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "_tmp_hooks-store-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return new HookStore(path.join(root, "state.json"));
+}
+
+test("rollback restores only the affected trust or disable key", (t) => {
+  const store = ledger(t);
+  store.change("trust", "key", "original");
+  store.change("disable", "key");
+  store.record({ id: "one", status: "completed" });
+  const { data } = store;
+  const { runs, trust, disabled } = data;
+  const original = trust.key;
+  store.flush = () => { throw new Error("read only"); };
+  for (const [action, key] of [["trust", "key"], ["revoke", "key"], ["enable", "key"],
+    ["disable", "new"], ["trust", "new"]]) {
+    assert.throws(() => store.change(action, key, "edited"), /read only/);
+    assert.equal(store.data, data);
+    assert.equal(store.data.runs, runs);
+    assert.equal(store.data.trust.key, original);
+    assert.deepEqual(trust, { key: original });
+    assert.deepEqual(disabled, { key: true });
+  }
+});
+
+test("an older async record cannot overwrite a synchronous completion", async (t) => {
+  const store = ledger(t);
+  const pending = store.recordAsync({ id: "one", status: "running" });
+  assert.equal(store.data.runs[0].status, "running");
+  store.record({ id: "one", status: "completed" });
+  await pending;
+  const expected = [{ id: "one", status: "completed" }];
+  assert.deepEqual(store.data.runs, expected);
+  assert.deepEqual(JSON.parse(fs.readFileSync(store.path, "utf8")).runs, expected);
+});
+
+test("async writes serialize and cannot overwrite a synchronous revocation during rename", async (t) => {
+  const store = ledger(t);
+  store.change("trust", "key", "hash");
+  const rename = fs.promises.rename;
+  const reached = Promise.withResolvers(), resume = Promise.withResolvers();
+  let concurrent = 0, peak = 0;
+  fs.promises.rename = async (...args) => {
+    peak = Math.max(peak, ++concurrent);
+    reached.resolve();
+    try { await resume.promise; return await rename(...args); }
+    finally { concurrent--; }
+  };
+  syncBuiltinESMExports();
+  try {
+    const first = store.recordAsync({ id: "first", status: "running" });
+    await reached.promise;
+    store.change("revoke", "key");
+    resume.resolve();
+    await first;
+    assert.equal(new HookStore(store.path).trusted("key", "hash"), false);
+    const writes = Array.from({ length: 12 }, (_, i) => store.recordAsync({ id: String(i), status: "completed" }));
+    writes.push(store.recordAsync({ id: "first", status: "completed" }));
+    await store.idle();
+    const disk = new HookStore(store.path);
+    assert.equal(disk.data.runs.length, 13);
+    assert.deepEqual(disk.data, store.data);
+    assert.equal(peak, 1);
+    assert.deepEqual(fs.readdirSync(path.dirname(store.path)), ["state.json"]);
+    if (process.platform !== "win32") assert.equal(fs.statSync(store.path).mode & 0o777, 0o600);
+    await Promise.all(writes);
+  } finally {
+    resume.resolve();
+    fs.promises.rename = rename;
+    syncBuiltinESMExports();
+  }
+});
+
+test("failed async replacements remove their temp file and leave the queue usable", async (t) => {
+  const store = ledger(t);
+  const file = store.path;
+  store.path = path.join(path.dirname(file), "directory");
+  fs.mkdirSync(store.path);
+  await assert.rejects(store.flushAsync());
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ["directory"]);
+  store.path = file;
+  await store.recordAsync({ id: "retry", status: "completed" });
+  assert.deepEqual(new HookStore(file).data, store.data);
 });
 
 test("native spaced paths keep discovery, repeated ledger replacement and permissions platform-correct", (t) => {

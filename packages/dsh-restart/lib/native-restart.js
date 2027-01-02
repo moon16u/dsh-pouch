@@ -72,9 +72,10 @@ export async function scheduleNativeRestart(ctx, home, sessionId, delayMs, track
         time: new Date().toISOString(), reason: error.message, logPath, retryCount: 0,
       });
     };
-    untrack = track(() => fail(new Error("Native restart was cancelled before handoff.")));
-    timer = setTimeout(() => fail(new Error("Native restart helper did not become ready.")), 5000);
     child.once("error", fail);
+    untrack = track(() => fail(new Error("Native restart was cancelled before handoff.")));
+    if (settled) return;
+    timer = setTimeout(() => fail(new Error("Native restart helper did not become ready.")), 5000);
     child.once("exit", (code, signal) => {
       if (!committed && !settled) {
         fail(new Error(`Native restart helper exited before handoff (${code ?? signal}).`));

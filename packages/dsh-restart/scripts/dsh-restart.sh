@@ -39,6 +39,10 @@
 # for the restart is the one restarted.
 # ============================================================================
 set -euo pipefail
+ORIG_UMASK="$(umask)"
+umask 077
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+SCRIPT_PATH="$SCRIPT_DIR/$(basename -- "$0")"
 
 # --explain: print the guidance embedded above and exit without doing anything.
 # The banner is the whole comment block between the shebang line and the first
@@ -86,7 +90,7 @@ PROFILE_HOME_ARG=""
 EXTRA_ARGS=()
 TARGET_NODE=""
 TARGET_PLAN=""
-WORKER="$(cd "$(dirname "$0")" && pwd)/../lib/linux-restart.js"
+WORKER="$SCRIPT_DIR/../lib/linux-restart.js"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -152,9 +156,13 @@ fi
 if [[ "${DSH_RESTART_DETACHED:-}" != "1" ]]; then
   # --- launcher mode: re-exec self as a detached worker and return ---
   LOG="$PROFILE_HOME/dsh-restart.log"
-  mkdir -p "$PROFILE_HOME"
+  mkdir -p -m 700 "$PROFILE_HOME"
   : > "$LOG"
-  nohup setsid env DSH_RESTART_DETACHED=1 bash "$0" "${ORIG_ARGS[@]}" >>"$LOG" 2>&1 < /dev/null &
+  chmod 600 "$LOG"
+  (
+    umask "$ORIG_UMASK"
+    exec nohup setsid env DSH_RESTART_DETACHED=1 bash "$SCRIPT_PATH" "${ORIG_ARGS[@]}"
+  ) >>"$LOG" 2>&1 < /dev/null &
   echo "dsh-restart worker launched (pid $!), see $LOG"
   exit 0
 fi
@@ -182,14 +190,27 @@ fi
 # code are already gone; the only survivor is this detached bash chain, so the
 # error page can only be served from here. See dsh-restart-error-server.js.
 serve_error_page_and_fail() {
+  local original_umask="${ORIG_UMASK:-$(umask)}"
+  umask 077
+  local script_dir="${SCRIPT_DIR:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)}"
+  local script_path="${SCRIPT_PATH:-$script_dir/$(basename -- "$0")}"
   local reason="$1"
   local cfg="$PROFILE_HOME/restart-failed.json"
-  # Reconstruct the argv that reproduces this exact restart, including the home
-  # it targeted: the retry button must restart the same instance, not the mode
-  # default (which is a different instance whenever --profile-home was used).
+  json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+  }
+  # Reconstruct the argv that reproduces this exact restart, including the
+  # resolved absolute home it targeted: the retry button must restart the same
+  # instance even after worker `cd` or when a relative home / DSH_HOME was used.
   local args_json="[" sep=""
   append_arg_json() {
-    args_json+="${sep}\"$1\""
+    args_json+="${sep}\"$(json_escape "$1")\""
     sep=", "
   }
   if [[ "$MODE" == "dev" ]]; then
@@ -198,10 +219,8 @@ serve_error_page_and_fail() {
     append_arg_json "--port"
     append_arg_json "$PORT_ARG"
   fi
-  if [[ -n "${PROFILE_HOME_ARG:-}" ]]; then
-    append_arg_json "--profile-home"
-    append_arg_json "$PROFILE_HOME_ARG"
-  fi
+  append_arg_json "--profile-home"
+  append_arg_json "$PROFILE_HOME"
   args_json+="]"
 
   # Port probe WITHOUT -f: ANY http answer counts — a previous error page
@@ -225,24 +244,26 @@ serve_error_page_and_fail() {
   local prev_retries prev_last
   prev_retries="$(sed -n 's/.*"retryCount": *\([0-9]\{1,\}\).*/\1/p' "$cfg" 2>/dev/null | tail -1 || true)"
   prev_last="$(sed -n 's/.*"lastRetryAt": *"\([^"]*\)".*/\1/p' "$cfg" 2>/dev/null | tail -1 || true)"
+  : >> "$cfg"
+  chmod 600 "$cfg"
   cat > "$cfg" <<EOF
 {
   "time": "$(date '+%Y-%m-%dT%H:%M:%S')",
-  "mode": "$MODE",
+  "mode": "$(json_escape "$MODE")",
   "port": $PORT,
-  "reason": "$reason",
-  "profileHome": "$PROFILE_HOME",
-  "scriptPath": "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")",
+  "reason": "$(json_escape "$reason")",
+  "profileHome": "$(json_escape "$PROFILE_HOME")",
+  "scriptPath": "$(json_escape "$script_path")",
   "args": $args_json,
   "workerPid": $$,
   "retryCount": ${prev_retries:-0},
-  "lastRetryAt": "${prev_last:-}"
+  "lastRetryAt": "$(json_escape "${prev_last:-}")"
 }
 EOF
 
   local node_bin err_server err_log
   node_bin="${NODE_BIN:-$(command -v node 2>/dev/null || echo "$HOME/node/bin/node")}"
-  err_server="$(cd "$(dirname "$0")" && pwd)/dsh-restart-error-server.js"
+  err_server="$script_dir/dsh-restart-error-server.js"
   err_log="$PROFILE_HOME/dsh-restart-error-server.log"
   if [[ ! -x "$node_bin" || ! -f "$err_server" ]]; then
     echo "error: cannot start error page server (node=$node_bin server=$err_server)" >&2
@@ -250,8 +271,13 @@ EOF
     exit 1
   fi
   : > "$err_log"
+  chmod 600 "$err_log"
   echo "serving failure report at http://127.0.0.1:$PORT/ (log: $err_log)"
-  nohup setsid "$node_bin" "$err_server" --config "$cfg" >>"$err_log" 2>&1 < /dev/null &
+  # The fallback's retry launcher must also inherit the original mask.
+  (
+    umask "$original_umask"
+    exec nohup setsid "$node_bin" "$err_server" --config "$cfg"
+  ) >>"$err_log" 2>&1 < /dev/null &
   sleep 1
   if curl --noproxy '*' -sS -o /dev/null -m 2 "http://127.0.0.1:$PORT/" 2>/dev/null; then
     echo "error page is live at http://127.0.0.1:$PORT/ (refresh the old DSH tab to see it)"
@@ -265,6 +291,7 @@ EOF
 # The plugin already detached its helper. Keep the original argv as JSON
 # through both Bash invocations and hand it directly to the original Node.
 if [[ -n "$TARGET_PLAN" ]]; then
+  umask "$ORIG_UMASK"
   exec "$TARGET_NODE" "$WORKER" --target-plan "$PROFILE_HOME" "$TARGET_PLAN"
 fi
 
@@ -277,7 +304,10 @@ fi
 mapfile -t candidates < <(pgrep -f '[n]ode .*/dsh(/lib/bin.js)?( --profile[ =]web| web)( |$)' || true)
 if (( ${#candidates[@]} )); then
   status=0
-  "${NODE_BIN:-node}" "$WORKER" --manual "$PROFILE_HOME" "$PORT" "${candidates[@]}" || status=$?
+  (
+    umask "$ORIG_UMASK"
+    exec "${NODE_BIN:-node}" "$WORKER" --manual "$PROFILE_HOME" "$PORT" "${candidates[@]}"
+  ) || status=$?
   if [[ "$status" != 3 ]]; then exit "$status"; fi
 fi
 
@@ -305,28 +335,28 @@ fi
 
 echo "starting DSH ($MODE)  NODE_USE_ENV_PROXY=$NODE_USE_ENV_PROXY  NODE_OPTIONS=$NODE_OPTIONS"
 DSH_EXEC="${DSH_BIN:-$(which dsh 2>/dev/null || echo "$HOME/node/bin/dsh")}"
+: >> "$PROFILE_HOME/dsh-web.out.log"
+chmod 600 "$PROFILE_HOME/dsh-web.out.log"
 if [[ "$MODE" == "dev" ]]; then
   cd "${DSH_WORKSPACE:-$PWD}"
-  # -u DSH_RESTART_DETACHED/-u DSH_SHELL/-u DSH_RESTART_ALLOWED: never leak
-  # the launcher's markers into the DSH environment. A worker carries
-  # DSH_RESTART_DETACHED=1; if the started DSH inherits it, the NEXT
-  # scheduled helper skips launcher mode entirely and the marker propagates
-  # to every future generation (seen live in production). ALLOWED is stripped
-  # too: combined with an inherited DSH_SHELL it would silently bypass the
-  # "refuse to restart from inside a DSH session" guard.
-  DSH_HOME="$PROFILE_HOME" \
-  nohup setsid env -u DSH_RESTART_DETACHED -u DSH_SHELL -u DSH_RESTART_ALLOWED "$DSH_EXEC" web --no-open "${EXTRA_ARGS[@]}" >>"$PROFILE_HOME/dsh-web.out.log" 2>&1 < /dev/null &
+  WEB_ARGS=(web)
 else
-  # --no-open: the tab that requested the restart reconnects on its own; without
-  # it every restart opened a second tab with a fresh launch token. The systemd
-  # unit already passes it — only this hand-launched path was missing it.
   cd "${DSH_WORKSPACE:-$HOME}"
-  DSH_HOME="$PROFILE_HOME" \
-  nohup setsid env -u DSH_RESTART_DETACHED -u DSH_SHELL -u DSH_RESTART_ALLOWED "$DSH_EXEC" --profile web --no-open "${EXTRA_ARGS[@]}" >>"$PROFILE_HOME/dsh-web.out.log" 2>&1 < /dev/null &
+  WEB_ARGS=(--profile web)
 fi
 
+# Open the log under 077, then restore the caller's mask in the child only.
+# Clear restart markers so the next generation keeps its normal launch guards.
+(
+  umask "$ORIG_UMASK"
+  export DSH_HOME="$PROFILE_HOME"
+  exec nohup setsid env -u DSH_RESTART_DETACHED -u DSH_SHELL -u DSH_RESTART_ALLOWED \
+    "$DSH_EXEC" "${WEB_ARGS[@]}" --no-open "${EXTRA_ARGS[@]}"
+) >>"$PROFILE_HOME/dsh-web.out.log" 2>&1 < /dev/null &
 NEW_PID=$!
 echo "launched pid: $NEW_PID"
+: >> "$PROFILE_HOME/dsh-restart.pid"
+chmod 600 "$PROFILE_HOME/dsh-restart.pid"
 echo "$NEW_PID" > "$PROFILE_HOME/dsh-restart.pid"
 
 # A fresh manual start still needs a live process and a healthy listener.

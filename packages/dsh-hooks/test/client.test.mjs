@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import vm from "node:vm";
 import { API } from "../lib/hooks/routes.js";
 const manifest = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url)));
@@ -274,6 +275,116 @@ test("source opens a native modal with event groups and no definition editor", (
     assert.ok(all(tree).some((node) => node.type === client.HookRow));
     assert.ok(!all(tree).some((node) => ["input", "textarea", "select"].includes(node.type)));
   } finally { React.useState = old; }
+});
+
+test("hook controls announce their target and expose the unapproved review panel", () => {
+  for (const trusted of [false, true]) {
+    const row = client.HookRow({ entry: { ...entry, trusted, statusMessage: "Workspace context" }, card: view, t: (key) => key });
+    const button = all(row).find((node) => node.type === "Button");
+    const action = trusted ? "revoke" : "approve";
+    assert.equal(text(button), action);
+    assert.equal(button.props["aria-label"], action + ": Workspace context");
+    const toggle = all(row).find((node) => node.type === "Switch");
+    assert.equal(toggle.props.checked, trusted);
+    assert.equal(toggle.props["aria-expanded"], undefined);
+    assert.equal(toggle.props["aria-controls"], undefined);
+    if (trusted) assert.equal(toggle.props.describedBy, undefined);
+    else {
+      assert.match(toggle.props.label, /reviewHook: Workspace context/);
+      const hint = all(row).find((node) => node.props.id === toggle.props.describedBy);
+      assert.equal(hint.props.className, "wh-sr");
+      assert.equal(text(hint), "reviewHint");
+    }
+  }
+});
+
+test("DSH Switch and Button forward hook accessibility attributes to native buttons", () => {
+  // Resolve the installed DSH client bundle from the workspace's DSH dependencies.
+  const dsh = createRequire(import.meta.resolve("@deepseek-ai/dsh-api-workspace-files"));
+  const id = "@deepseek-ai/dsh-client-ui-primitives";
+  const chunks = new Map();
+  vm.runInNewContext(fs.readFileSync(dsh.resolve(id + "/client"), "utf8"), {
+    window: { addEventListener() {}, __ModuleLoader__: { load({ chunk, factory }) { chunks.set(chunk, factory); } } },
+    document: { createElement: () => ({}) }, setTimeout, clearTimeout,
+  });
+  // Use the same element tree as the unit tests, executing the bundle's actual component functions.
+  function render(type, props, ...children) {
+    if (typeof type !== "function") return h(type, props, ...children);
+    return type({ ...props, children: children.length === 1 ? children[0] : children });
+  }
+  const jsx = (type, { children, ...props }) => render(type, props, ...[children].flat());
+  const modules = {
+    react: { ...React, createElement: render, forwardRef: (fn) => fn, memo: (fn) => fn, createContext: () => ({}), Component: class {} },
+    "react/jsx-runtime": { jsx, jsxs: jsx }, "react-dom": {}, "@deepseek-ai/dsh-client-store": {},
+  };
+  const load = (name) => name.startsWith("./") ? chunks.get(name.slice(2))(load) : modules[name];
+  modules[id] = chunks.get(undefined)(load);
+  const { HookRow } = registration.factory(load);
+  for (const trusted of [false, true]) {
+    const row = HookRow({ entry: { ...entry, trusted }, card: view, t: (key) => key });
+    const buttons = all(row).filter((node) => node.type === "button");
+    const toggle = buttons.find((node) => node.props.role === "switch");
+    assert.equal(toggle.props["aria-label"], trusted ? "disable: context (trusted)" : "reviewHook: context (pending)");
+    const action = trusted ? "revoke" : "approve";
+    assert.equal(buttons.find((node) => text(node).trim() === action).props["aria-label"], action + ": context");
+    const hint = all(row).find((node) => node.props.className === "wh-sr");
+    if (trusted) {
+      assert.equal(hint, undefined);
+      assert.equal(toggle.props["aria-describedby"], undefined);
+    } else {
+      assert.ok(hint.props.id);
+      assert.equal(toggle.props["aria-describedby"], hint.props.id);
+      assert.equal(text(hint), "reviewHint");
+    }
+  }
+});
+
+test("modal groups have semantic headings and announce successful actions in each locale", async () => {
+  let locale;
+  client.apply({ effect: (register) => register(), locale: {
+    register: (_, dictionaries) => { locale = dictionaries; }, bind: () => (key) => key,
+  }, slots: { inject() {} } });
+  const original = React.useState, fetch = browser.fetch;
+  browser.fetch = async (url) => ({ ok: true, json: async () => url.endsWith("/review")
+    ? { entry, nonce: "one-use" } : { ...view, roots: [entry.cwd] } });
+  try {
+    for (const language of ["en", "zh"]) {
+      const state = [[view], client.sourceCards([view])[0].key, false, false, "", null, ""];
+      const render = () => {
+        let index = 0;
+        React.useState = () => {
+          const slot = index++;
+          return [state[slot], (value) => { state[slot] = value; }];
+        };
+        return all(client.ApprovalPage({ t: (key) => locale[language][key] })).find((node) => node.type === "Modal");
+      };
+      const header = all(render()).find((node) => node.props.className === "wh-event-head");
+      assert.ok(all(header).some((node) => node.type === "h3" && text(node) === entry.event));
+      const notice = () => all(render()).find((node) => node.props.className === "wh-sr");
+      assert.equal(notice().props.role, "status");
+      assert.equal(notice().props["aria-live"], "polite");
+      assert.equal(text(notice()), "");
+      for (const [action, key] of [["review", "reviewOpened"], ["approve", "approvedHook"],
+        ["disable", "disabledHook"], ["enable", "enabledHook"], ["revoke", "revokedHook"]]) {
+        const row = all(render()).find((node) => node.type === client.HookRow).props;
+        if (action === "review") await row.onReview(entry);
+        else if (action === "approve") await row.onApprove(entry);
+        else await row.onAction(action, entry);
+        assert.ok(locale[language][key]);
+        assert.equal(text(notice()), locale[language][key] + " " + entry.id);
+      }
+    }
+  } finally { React.useState = original; browser.fetch = fetch; }
+});
+
+test("native label tokens use high-contrast fallbacks and live status is visually hidden", () => {
+  assert.doesNotMatch(source, /#777|#8a8a8a/i);
+  for (const selector of [".wh-refresh", ".wh-muted", ".wh-state", ".wh-details summary", ".wh-fields dt"]) {
+    const start = source.indexOf(selector + "{");
+    assert.match(source.slice(start, source.indexOf("}", start)), /var\(--dsw-alias-label-secondary,#595959\)/);
+  }
+  assert.match(source, /\.wh-sr\{position:absolute;width:1px;height:1px;[^}]*clip:rect\(0,0,0,0\)/);
+  assert.match(source, /\.wh-event-head h3\{font-size:14px;font-weight:600;margin:0;line-height:1\.4\}/);
 });
 
 test("expanded modal is viewport bounded and only its body scrolls", () => {

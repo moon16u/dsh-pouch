@@ -87,6 +87,26 @@ test("native scheduler waits for helper readiness and commits before appExit", a
   assert.equal(cancel, undefined);
 });
 
+test("synchronous cancellation at registration never arms the native readiness timer", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "_tmp_native-disposed-"));
+  t.after(() => renameSync(home, `${home}.recovered`));
+  const child = Object.assign(new EventEmitter(), {
+    connected: true,
+    disconnect() { this.connected = false; },
+    unref() {},
+  });
+  const runtime = {
+    platform: process.platform, execPath: process.execPath, execArgv: [],
+    argv: [process.execPath, process.execPath], pid: process.pid,
+    versions: {}, connected: false, cwd: () => home, env: {},
+  };
+  const timer = t.mock.method(globalThis, "setTimeout", () => {});
+  await assert.rejects(scheduleNativeRestart(context(home, assert.fail), home, "test", 10,
+    stop => stop(), assert.fail, { runtime, spawn: () => child }), /cancelled before handoff/);
+  assert.equal(child.connected, false);
+  assert.equal(timer.mock.callCount(), 0);
+});
+
 test("a late helper readiness message cannot restart a cancelled host", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "_tmp_native-cancel-"));
   t.after(() => renameSync(home, `${home}.recovered`));

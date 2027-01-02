@@ -1,7 +1,9 @@
 import { join } from "node:path";
 import { currentDshHome, webLaunchPlan } from "./launch-plan.js";
-import { accessSync, constants, readFileSync, statSync, mkdirSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { constants, readFileSync, statSync } from "node:fs";
+import { access, mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { processStart } from "./linux-restart.js";
 import { fileURLToPath } from "node:url";
 import { defineTool } from "@deepseek-ai/dsh-tools";
@@ -13,6 +15,7 @@ export const inject = ["commands", "tools"];
 // the request. Even if a model passes delay_ms (e.g. 15000), it is ignored and
 // replaced with this constant.
 const FIXED_DELAY_MS = 3000;
+const execFileAsync = promisify(execFile);
 const SCRIPT = join(fileURLToPath(new URL("../scripts/", import.meta.url)), "dsh-restart.sh");
 // Written by dsh-restart.sh's failure branches; removed by its success path.
 const FAILURE_MARKER = "restart-failed.json";
@@ -28,15 +31,28 @@ function errorText(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
-function logTail(path) {
+async function logTail(path) {
   try {
-    return readFileSync(path, "utf8").slice(-2000).trim();
+    const file = await open(path, "r");
+    try {
+      const { size } = await file.stat();
+      const buffer = Buffer.alloc(Math.min(size, 2048));
+      const offset = size - buffer.length;
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, offset);
+      let start = 0;
+      if (offset > 0) {
+        while (start < bytesRead && (buffer[start] & 0xc0) === 0x80) start++;
+      }
+      return buffer.toString("utf8", start, bytesRead).trim();
+    } finally {
+      await file.close();
+    }
   } catch {
     return "";
   }
 }
 
-function schedulingFailure(dshHome, attempt, reason, logPath, publish) {
+async function schedulingFailure(dshHome, attempt, reason, logPath, publish) {
   const failure = {
     source: "schedule",
     attemptId: attempt.id,
@@ -48,26 +64,30 @@ function schedulingFailure(dshHome, attempt, reason, logPath, publish) {
   };
   // Keep the live GUI notification even if the home becomes unwritable.
   publish(failure);
-  writeFileSync(join(dshHome, FAILURE_MARKER), JSON.stringify(failure), { mode: 0o600 });
+  await writeFile(join(dshHome, FAILURE_MARKER), JSON.stringify(failure), { mode: 0o600 });
   return failure;
 }
 
-function scheduleDetachedRestart(plan, delayMs, track, publish) {
+async function scheduleDetachedRestart(plan, delayMs, track, publish, signal) {
   const { home: dshHome, id, sessionId } = plan;
   const attempt = { id, sessionId };
-  const start = processStart(plan.ownerPid);
+  await access(SCRIPT, constants.R_OK);
+  signal.throwIfAborted();
+  await execFileAsync("/bin/bash", ["-n", SCRIPT]);
+  const start = processStart(plan.ownerPid, await readFile(`/proc/${plan.ownerPid}/stat`, "utf8"));
+  signal.throwIfAborted();
   const statusPath = join(dshHome, "dsh-restart.schedule.status");
   const scheduleLog = join(dshHome, "dsh-restart.schedule.log");
   const helperLog = join(dshHome, "dsh-restart-helper.log");
   const args = ["--profile-home", dshHome, "--target-plan", plan.executable, JSON.stringify({ ...plan, start, entryIndex: process.execArgv.length })]
     .map(shellQuote)
     .join(" ");
-  accessSync(SCRIPT, constants.R_OK);
-  execFileSync("/bin/bash", ["-n", SCRIPT], { stdio: ["ignore", "pipe", "pipe"] });
   const helper = `#!/usr/bin/env bash
 # Detached restart helper written by @moon16u/dsh-restart.
 # Record the launcher result even when bash cannot open the installed script.
 set -e
+ORIG_UMASK="$(umask)"
+umask 077
 report_exit() {
   code=$?
   printf '%s %s\\n' ${shellQuote(attempt.id)} "$code" > ${shellQuote(statusPath)}
@@ -75,11 +95,15 @@ report_exit() {
 trap report_exit EXIT
 printf '%s running\\n' ${shellQuote(attempt.id)} > ${shellQuote(statusPath)}
 sleep ${Math.max(0, Number(delayMs) || 0) / 1000}
-DSH_RESTART_DETACHED=1 /bin/bash ${shellQuote(SCRIPT)} ${args} >> ${shellQuote(scheduleLog)} 2>&1
+(
+  umask "$ORIG_UMASK"
+  DSH_RESTART_DETACHED=1 exec /bin/bash ${shellQuote(SCRIPT)} ${args}
+) >> ${shellQuote(scheduleLog)} 2>&1
 `;
   const helperPath = join(dshHome, `dsh-restart-helper-${plan.ownerPid}.sh`);
-  mkdirSync(dshHome, { recursive: true });
-  writeFileSync(helperPath, helper, { mode: 0o700 });
+  await mkdir(dshHome, { recursive: true, mode: 0o700 });
+  await writeFile(helperPath, helper, { mode: 0o700 });
+  signal.throwIfAborted();
   // Test/ops safety valve: with DSH_RESTART_DRY_RUN=1 the helper file is
   // written but never spawned. The smoke tests set this — their handler
   // invocations would otherwise schedule a REAL detached restart of whatever
@@ -88,8 +112,8 @@ DSH_RESTART_DETACHED=1 /bin/bash ${shellQuote(SCRIPT)} ${args} >> ${shellQuote(s
   if (process.env.DSH_RESTART_DRY_RUN === "1") {
     return helperPath;
   }
-  writeFileSync(scheduleLog, "", { mode: 0o600 });
-  writeFileSync(helperLog, "", { mode: 0o600 });
+  await writeFile(scheduleLog, "", { mode: 0o600 });
+  await writeFile(helperLog, "", { mode: 0o600 });
   // Launch the helper through setsid+nohup so it is reparented to init
   // immediately and survives the DSH process being killed. A plain
   // spawn(detached) does not reparent while the parent DSH process is still
@@ -98,44 +122,82 @@ DSH_RESTART_DETACHED=1 /bin/bash ${shellQuote(SCRIPT)} ${args} >> ${shellQuote(s
   command -v "$dependency" >/dev/null || { printf 'Missing restart dependency: %s\\n' "$dependency" >&2; exit 127; }
 done
 nohup setsid env DSH_RESTART_ALLOWED=1 DSH_HOME=${shellQuote(dshHome)} /bin/bash ${shellQuote(helperPath)} >>${shellQuote(helperLog)} 2>&1 < /dev/null &`;
-  execFileSync("/bin/bash", ["-c", launch], { stdio: ["ignore", "pipe", "pipe"] });
-  const deadline = Date.now() + delayMs + 5000;
-  const timer = setInterval(() => {
+  signal.throwIfAborted();
+  await execFileAsync("/bin/bash", ["-c", launch]);
+  const launchTime = Date.now();
+  const startupDeadline = launchTime + delayMs + 5000;
+  // Allow 10s for shutdown, 30s for readiness and 5s of margin. Repeated
+  // observations of "running" must not keep moving the deadline forward.
+  const workerDeadline = launchTime + delayMs + 45000;
+  let acknowledged = false;
+  let busy = false;
+  let stopped = false;
+  const timer = setInterval(async () => {
+    if (busy || stopped) return;
+    busy = true;
     try {
-      const status = logTail(statusPath).split(" ");
-      if (status[0] === attempt.id && status[1] === "0") {
+      const [statusId, code] = (await logTail(statusPath)).split(" ");
+      if (stopped) return;
+      if (statusId === attempt.id && code === "running") acknowledged = true;
+      if (statusId === attempt.id && code === "0") {
         stop();
         return;
       }
-      const failed = status[0] === attempt.id && /^\d+$/.test(status[1]);
+      const failed = statusId === attempt.id && /^\d+$/.test(code);
+      const deadline = acknowledged ? workerDeadline : startupDeadline;
       if (!failed && Date.now() < deadline) return;
-      stop();
-      const logPath = failed && logTail(scheduleLog) ? scheduleLog : helperLog;
-      const detail = logTail(logPath);
+      const launcherDetail = failed ? await logTail(scheduleLog) : "";
+      const logPath = launcherDetail ? scheduleLog : helperLog;
+      const detail = launcherDetail || await logTail(helperLog);
+      if (stopped) return;
       const reason = failed
-        ? `Restart launcher exited with code ${status[1]}.`
+        ? `Restart launcher exited with code ${code}.`
         : "Restart helper did not report completion before the deadline.";
-      schedulingFailure(dshHome, attempt, detail ? `${reason}\n${detail}` : reason, logPath, publish);
+      await schedulingFailure(dshHome, attempt, detail ? `${reason}\n${detail}` : reason, logPath, publish);
+      stop();
     } catch (error) {
       stop();
       console.error("[dsh-restart] cannot record scheduling failure:", error);
+    } finally {
+      busy = false;
     }
   }, 100);
+  let untrack;
   const stop = () => {
+    stopped = true;
     clearInterval(timer);
     untrack?.();
   };
-  const untrack = track(stop);
+  untrack = track(stop);
   timer.unref();
   return helperPath;
 }
 
-function readFailure(liveFailure, home) {
+function recentFailure(liveFailure) {
   const latest = liveFailure();
-  if (latest && Date.now() - Date.parse(latest.time) <= FAILURE_NOTICE_MAX_AGE_MS) return latest;
+  return latest && Date.now() - Date.parse(latest.time) <= FAILURE_NOTICE_MAX_AGE_MS ? latest : null;
+}
+
+function readFailure(liveFailure, home) {
+  const latest = recentFailure(liveFailure);
+  if (latest) return latest;
   const path = join(home, FAILURE_MARKER);
   if (Date.now() - statSync(path).mtimeMs > FAILURE_NOTICE_MAX_AGE_MS) return null;
   return JSON.parse(readFileSync(path, "utf8"));
+}
+
+async function readFailureAsync(liveFailure, home) {
+  const latest = recentFailure(liveFailure);
+  if (latest) return latest;
+  const path = join(home, FAILURE_MARKER);
+  try {
+    const info = await stat(path);
+    if (!info.isFile() || Date.now() - info.mtimeMs > FAILURE_NOTICE_MAX_AGE_MS) return null;
+    return JSON.parse(await readFile(path, "utf8"));
+  } catch {
+    // No marker, a partial write, or an unavailable home means no notice.
+    return null;
+  }
 }
 
 function registerFailureStatus(ctx, liveFailure, home) {
@@ -147,14 +209,9 @@ function registerFailureStatus(ctx, liveFailure, home) {
       path: "/api/dsh-restart/status",
       methods: ["GET"],
       requestBody: "buffered",
-      fetch() {
-        let failure = null;
-        try {
-          const marker = readFailure(liveFailure, home);
-          if (marker?.source === "schedule") failure = marker;
-        } catch {
-          // No marker, a partial write, or an unavailable home means no notice.
-        }
+      async fetch() {
+        const marker = await readFailureAsync(liveFailure, home);
+        const failure = marker?.source === "schedule" ? marker : null;
         return new Response(JSON.stringify({ failure }), {
           headers: {
             "content-type": "application/json; charset=utf-8",
@@ -210,11 +267,13 @@ export function apply(ctx) {
   }
   const home = currentDshHome(ctx.get?.("profileContext")?.home);
   const monitors = new Set();
+  const lifetime = new AbortController();
   let scheduling = false;
   let latestFailure = null;
   const liveFailure = () => latestFailure;
   if (typeof ctx.effect === "function") {
     ctx.effect(() => () => {
+      lifetime.abort(new Error("DSH restart cancelled because the plugin was disposed."));
       for (const stop of monitors) stop();
       monitors.clear();
     });
@@ -243,7 +302,10 @@ export function apply(ctx) {
     if (monitors.size || scheduling) return { ok: false, text: "A DSH restart is already scheduled; wait for its launcher to finish." };
     scheduling = true;
     try {
+      lifetime.signal.throwIfAborted();
       const track = (stop) => {
+        // The scope may have been disposed while the launcher was starting.
+        if (lifetime.signal.aborted) return stop();
         monitors.add(stop);
         return () => monitors.delete(stop);
       };
@@ -251,9 +313,11 @@ export function apply(ctx) {
       let helperPath;
       if (process.platform === "win32" || process.platform === "darwin") {
         const { scheduleNativeRestart } = await import("./native-restart.js");
+        lifetime.signal.throwIfAborted();
         helperPath = await scheduleNativeRestart(ctx, home, agent?.session?.id, FIXED_DELAY_MS, track, publish);
       } else {
-        helperPath = scheduleDetachedRestart(webLaunchPlan(ctx, home, agent?.session?.id), FIXED_DELAY_MS, track, publish);
+        const plan = webLaunchPlan(ctx, home, agent?.session?.id);
+        helperPath = await scheduleDetachedRestart(plan, FIXED_DELAY_MS, track, publish, lifetime.signal);
       }
       return { ok: true, text: `DSH restart scheduled in ${FIXED_DELAY_MS / 1000}s. Helper: ${helperPath}` };
     } catch (error) {

@@ -1,24 +1,42 @@
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdir, open, rename as renameFile, unlink } from "node:fs/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 
 /** Bounded Windows sharing-violation retries, as in dsh-atomic-write. */
+function retryDelay(error, platform, retries) {
+  if (platform !== "win32" || !["EACCES", "EBUSY", "EPERM"].includes(error.code) || retries >= 8) throw error;
+  return Math.min(20 * 2 ** retries, 200);
+}
+
 export function replaceState(temp, path, {
   platform = process.platform, rename = renameSync,
   wait = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
 } = {}) {
-  let delay = 20;
   for (let retries = 0;; retries++) {
     try { rename(temp, path); return; } catch (error) {
-      if (platform !== "win32" || !["EACCES", "EBUSY", "EPERM"].includes(error.code) || retries >= 8) throw error;
-      wait(delay);
-      delay = Math.min(delay * 2, 200);
+      wait(retryDelay(error, platform, retries));
+    }
+  }
+}
+
+export async function replaceStateAsync(temp, path, {
+  platform = process.platform, rename = renameFile, wait = sleep,
+} = {}) {
+  for (let retries = 0;; retries++) {
+    try { await rename(temp, path); return; } catch (error) {
+      await wait(retryDelay(error, platform, retries));
     }
   }
 }
 
 /** Small host-owned ledger. Never accepts trust declarations from project files. */
 export class HookStore {
+  #pendingFlush = Promise.resolve();
+  #revision = 0;
+  #publishing;
+
   constructor(path) {
     this.path = path;
     this.data = { version: 1, trust: {}, disabled: {}, runs: [] };
@@ -44,28 +62,83 @@ export class HookStore {
       const fd = openSync(temp, "wx", 0o600);
       created = true;
       try { writeFileSync(fd, JSON.stringify(this.data, null, 2) + "\n"); } finally { closeSync(fd); }
+      // An async rename already submitted to libuv must either have won the
+      // race (ENOENT) or lose its source before we publish a newer decision.
+      if (this.#publishing) {
+        try { unlinkSync(this.#publishing); }
+        catch (error) { if (error.code !== "ENOENT") throw error; }
+      }
       replaceState(temp, this.path);
+      this.#revision++;
     } catch (error) {
       if (created) unlinkSync(temp);
       throw error;
     }
   }
+  async #writeAsync() {
+    await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
+    const temp = `${this.path}.${randomUUID()}.tmp`;
+    const file = await open(temp, "wx", 0o600);
+    const revision = this.#revision;
+    let published = false;
+    try {
+      try { await file.writeFile(JSON.stringify(this.data, null, 2) + "\n"); }
+      finally { await file.close(); }
+      // A successful synchronous flush already includes this run.
+      if (revision !== this.#revision) return;
+      this.#publishing = temp;
+      try {
+        await replaceStateAsync(temp, this.path);
+        published = true;
+      } catch (error) {
+        if (revision === this.#revision || error.code !== "ENOENT") throw error;
+      }
+    } finally {
+      this.#publishing = undefined;
+      if (!published) {
+        try { await unlink(temp); }
+        catch (error) { if (error.code !== "ENOENT") throw error; }
+      }
+    }
+  }
+  flushAsync() {
+    const write = this.#pendingFlush.then(() => this.#writeAsync());
+    this.#pendingFlush = write.catch(() => {});
+    return write;
+  }
+  recordAsync(run) {
+    // Synchronous and asynchronous callers share a single mutation order.
+    this.#upsert({ ...run });
+    return this.flushAsync();
+  }
+  idle() { return this.#pendingFlush; }
   trusted(key, digest) { return this.data.trust[key]?.hash === digest; }
   disabled(key) { return this.data.disabled[key] === true; }
   change(action, key, digest) {
-    const before = structuredClone(this.data);
-    if (action === "trust") this.data.trust[key] = { hash: digest, at: new Date().toISOString() };
-    else if (action === "revoke") delete this.data.trust[key];
-    else if (action === "disable") this.data.disabled[key] = true;
-    else if (action === "enable") delete this.data.disabled[key];
+    const target = action === "trust" || action === "revoke" ? this.data.trust : this.data.disabled;
+    const existed = Object.hasOwn(target, key);
+    const before = target[key];
+    if (action === "trust") target[key] = { hash: digest, at: new Date().toISOString() };
+    else if (action === "disable") target[key] = true;
+    else if (action === "revoke" || action === "enable") delete target[key];
     else throw new Error("unknown hook action");
-    try { this.flush(); } catch (error) { this.data = before; throw error; }
+    try { this.flush(); } catch (error) {
+      if (existed) target[key] = before;
+      else delete target[key];
+      throw error;
+    }
   }
-  record(run) {
+  #upsert(run) {
     const existing = this.data.runs.findIndex((item) => item.id === run.id);
     if (existing < 0) this.data.runs.push(run);
     else this.data.runs[existing] = run;
-    this.data.runs = this.data.runs.slice(-200);
+    while (this.data.runs.length > 200) {
+      const done = this.data.runs.findIndex((item) => item.status !== "running");
+      this.data.runs.splice(done >= 0 ? done : 0, 1);
+    }
+  }
+  record(run) {
+    this.#upsert(run);
     this.flush();
   }
   history(cwd) { return this.data.runs.filter((run) => run.cwd === cwd).slice(-100).reverse(); }
